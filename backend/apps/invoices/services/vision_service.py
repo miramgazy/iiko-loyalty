@@ -163,6 +163,28 @@ def parse_json_from_llm_response(text: str) -> dict:
     raise ValueError(f"Не удалось извлечь структурированный JSON из ответа модели: {text[:200]}...")
 
 
+def build_system_prompt_with_glossary(catalog_glossary: Optional[List[str]] = None) -> str:
+    """
+    Формирует системный промпт с динамическим Catalog Grounding (справочником известных товаров заведения/поставщика).
+    """
+    if not catalog_glossary:
+        return SYSTEM_PROMPT
+
+    glossary_lines = "\n".join(f"- {item}" for item in catalog_glossary)
+    grounding_section = f"""
+
+СПРАВОЧНИК ИЗВЕСТНЫХ ТОВАРОВ ЭТОГО РЕСТОРАНА / ПОСТАВЩИКА (ГЛОССАРИЙ ДЛЯ СВЕРКИ):
+{glossary_lines}
+
+ПРАВИЛА ИСПОЛЬЗОВАНИЯ ГЛОССАРИЯ (CATALOG GROUNDING):
+1. В поле "raw_name" ВСЕГДА извлекайте ТОЧНО ТОТ ТЕКСТ, который напечатан в накладной, со всеми опечатками, сокращениями и символами (например: "Борж 0,33 стекл").
+2. В поле "clean_name":
+   - Если строка накладной сокращенно, неразборчиво или приблизительно указывает на позицию из глоссария (например, в накладной "Борж 0,33 стекл" или "Боржоми 0.33", а в глоссарии есть "Вода Боржоми 0.33л" или "Боржоми 0.33л"), ОБЯЗАТЕЛЬНО укажите в "clean_name" точное наименование из глоссария!
+   - Если в накладной указан товар, которого НЕТ в глоссарии (новая позиция поставщика), извлеките аккуратное наименование с сохранением конкретной марки/бренда (например "Лимонад Натахтари 0.5л"), НИ В КОЕМ СЛУЧАЕ НЕ обобщая его до абстрактных слов ("лимонад", "вода").
+"""
+    return SYSTEM_PROMPT + grounding_section
+
+
 class BaseVisionAdapter(ABC):
     def __init__(self, api_key: str, model_name: str, base_url: Optional[str] = None):
         self.api_key = api_key
@@ -170,21 +192,31 @@ class BaseVisionAdapter(ABC):
         self.base_url = base_url
 
     @abstractmethod
-    def extract_invoice_data(self, image_items: List[Dict[str, Any]]) -> dict:
+    def extract_invoice_data(
+        self,
+        image_items: List[Dict[str, Any]],
+        catalog_glossary: Optional[List[str]] = None
+    ) -> dict:
         """
         image_items: список словарей [{'bytes': b'...', 'mime_type': 'image/jpeg' или 'application/pdf'}]
+        catalog_glossary: список известных наименований товаров для Catalog Grounding
         """
         pass
 
 
 class GeminiVisionAdapter(BaseVisionAdapter):
-    def extract_invoice_data(self, image_items: List[Dict[str, Any]]) -> dict:
+    def extract_invoice_data(
+        self,
+        image_items: List[Dict[str, Any]],
+        catalog_glossary: Optional[List[str]] = None
+    ) -> dict:
         model = self.model_name or "gemini-2.5-flash"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
         if self.base_url:
             url = f"{self.base_url.rstrip('/')}/v1beta/models/{model}:generateContent?key={self.api_key}"
 
-        parts = [{"text": SYSTEM_PROMPT}]
+        prompt = build_system_prompt_with_glossary(catalog_glossary)
+        parts = [{"text": prompt}]
 
         for item in image_items:
             data_b64 = base64.b64encode(item['bytes']).decode('utf-8')
@@ -221,11 +253,16 @@ class GeminiVisionAdapter(BaseVisionAdapter):
 
 
 class OpenAIVisionAdapter(BaseVisionAdapter):
-    def extract_invoice_data(self, image_items: List[Dict[str, Any]]) -> dict:
+    def extract_invoice_data(
+        self,
+        image_items: List[Dict[str, Any]],
+        catalog_glossary: Optional[List[str]] = None
+    ) -> dict:
         model = self.model_name or "gpt-4o"
         url = (self.base_url or "https://api.openai.com/v1").rstrip('/') + "/chat/completions"
 
-        content_items = [{"type": "text", "text": SYSTEM_PROMPT}]
+        prompt = build_system_prompt_with_glossary(catalog_glossary)
+        content_items = [{"type": "text", "text": prompt}]
 
         for item in image_items:
             mime = item.get('mime_type', 'image/jpeg')
@@ -264,7 +301,11 @@ class OpenAIVisionAdapter(BaseVisionAdapter):
 
 
 class AnthropicVisionAdapter(BaseVisionAdapter):
-    def extract_invoice_data(self, image_items: List[Dict[str, Any]]) -> dict:
+    def extract_invoice_data(
+        self,
+        image_items: List[Dict[str, Any]],
+        catalog_glossary: Optional[List[str]] = None
+    ) -> dict:
         model = self.model_name or "claude-3-5-sonnet-20241022"
         url = (self.base_url or "https://api.anthropic.com/v1").rstrip('/') + "/messages"
 
@@ -281,9 +322,10 @@ class AnthropicVisionAdapter(BaseVisionAdapter):
                 }
             })
 
+        prompt = build_system_prompt_with_glossary(catalog_glossary)
         content_items.append({
             "type": "text",
-            "text": "Распознайте данную накладную строго по системным правилам в JSON."
+            "text": "Распознайте данную накладную строго по системным правилам в JSON с учетом предоставленного глоссария."
         })
 
         headers = {
@@ -293,7 +335,7 @@ class AnthropicVisionAdapter(BaseVisionAdapter):
         }
         payload = {
             "model": model,
-            "system": SYSTEM_PROMPT,
+            "system": prompt,
             "messages": [
                 {"role": "user", "content": content_items}
             ],
@@ -436,9 +478,78 @@ class VisionInvoiceService:
         else:
             return GeminiVisionAdapter(self.api_key, self.model, self.base_url)
 
+    def get_catalog_grounding_glossary(self, invoice) -> List[str]:
+        """
+        Формирует компактный и релевантный глоссарий товаров для 'Catalog Grounding':
+        1. Если у накладной указан поставщик (или есть история): берем товары этого поставщика из Базы знаний и прошлых накладных (до 60-80 шт).
+        2. Если поставщик новый или список мал: дополняем топ-активными позициями номенклатуры ресторана (до 150-200 шт).
+        """
+        glossary: List[str] = []
+        seen = set()
+
+        def add_item(name: Optional[str]):
+            if not name:
+                return
+            cleaned = str(name).strip()
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                glossary.append(cleaned)
+
+        # 1. Товары известного поставщика
+        supplier_id = getattr(invoice, 'iiko_supplier_id', None)
+        if supplier_id:
+            try:
+                from apps.invoices.models import SupplierProductAlias
+                aliases = SupplierProductAlias.objects.filter(
+                    organization=self.org,
+                    supplier_id=supplier_id
+                ).order_by('-usage_count')[:60]
+                for a in aliases:
+                    add_item(a.iiko_product_name)
+                    if a.raw_product_name:
+                        add_item(a.raw_product_name)
+            except Exception as e:
+                logger.warning(f"Error fetching supplier aliases for grounding: {e}")
+
+            try:
+                from apps.invoices.models import InvoiceItem
+                past_items = InvoiceItem.objects.filter(
+                    invoice__organization=self.org,
+                    invoice__iiko_supplier_id=supplier_id
+                ).exclude(iiko_product_name='').values_list('iiko_product_name', flat=True).distinct()[:50]
+                for p in past_items:
+                    add_item(p)
+            except Exception as e:
+                logger.warning(f"Error fetching past items for grounding: {e}")
+
+        # 2. Если поставщик неизвестен или товаров мало (< 30): дополняем номенклатурой ресторана
+        if len(glossary) < 30:
+            try:
+                from apps.invoices.models import IikoProductEmbedding
+                cat_items = IikoProductEmbedding.objects.filter(
+                    organization=self.org
+                ).values_list('name', flat=True)[:150]
+                for c in cat_items:
+                    add_item(c)
+            except Exception as e:
+                logger.warning(f"Error fetching catalog items for grounding: {e}")
+
+            if len(glossary) < 30:
+                try:
+                    from apps.invoices.services.matching_service import InvoiceMatchingService
+                    m_service = InvoiceMatchingService(self.org)
+                    prods = m_service.get_cached_products() or []
+                    for p in prods[:150]:
+                        add_item(p.get('name'))
+                except Exception as e:
+                    logger.warning(f"Error fetching iiko cached products for grounding: {e}")
+
+        return glossary[:250]
+
     def process_invoice(self, invoice) -> dict:
         """
-        Считывает изображения/PDF накладной, подготавливает и отправляет в выбранный Vision LLM.
+        Считывает изображения/PDF накладной, подготавливает и отправляет в выбранный Vision LLM
+        с динамическим подключением Catalog Grounding (глоссария номенклатуры ресторана/поставщика).
         """
         image_items = []
         images = invoice.images.all().order_by('page_number', 'id')
@@ -473,5 +584,6 @@ class VisionInvoiceService:
                 })
 
         adapter = self._get_adapter()
-        extracted_data = adapter.extract_invoice_data(image_items)
+        glossary = self.get_catalog_grounding_glossary(invoice)
+        extracted_data = adapter.extract_invoice_data(image_items, catalog_glossary=glossary)
         return validate_and_heal_extracted_data(extracted_data)

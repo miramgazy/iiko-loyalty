@@ -728,5 +728,58 @@ class AdvancedInvoiceMatchingAndOCRTest(TestCase):
         self.assertEqual(res["product_name"], "Вода Боржоми 0.33л")
         self.assertGreaterEqual(res["confidence"], 0.85)
 
+    def test_catalog_grounding_glossary_and_prompt(self):
+        from apps.invoices.services.vision_service import (
+            VisionInvoiceService, build_system_prompt_with_glossary
+        )
+
+        supp_id = uuid.uuid4()
+        # Создаем алиасы для поставщика
+        SupplierProductAlias.objects.create(
+            organization=self.org,
+            supplier_id=supp_id,
+            supplier_name="ТОО Напитки Мира",
+            raw_product_name="Борж 0.33",
+            normalized_raw_name="борж 0 33",
+            iiko_product_id=uuid.uuid4(),
+            iiko_product_name="Вода Боржоми 0.33л",
+            default_packaging_coefficient=Decimal("1.0"),
+            usage_count=10
+        )
+        SupplierProductAlias.objects.create(
+            organization=self.org,
+            supplier_id=supp_id,
+            supplier_name="ТОО Напитки Мира",
+            raw_product_name="Кола 0.5",
+            normalized_raw_name="кола 0 5",
+            iiko_product_id=uuid.uuid4(),
+            iiko_product_name="Coca-Cola 0.5л",
+            default_packaging_coefficient=Decimal("1.0"),
+            usage_count=8
+        )
+
+        invoice = Invoice.objects.create(
+            organization=self.org,
+            internal_number="INV-GROUND-01",
+            iiko_supplier_id=supp_id
+        )
+
+        self.org.vision_llm_api_key = "test_vision_key"
+        self.org.save()
+
+        v_service = VisionInvoiceService(self.org)
+        glossary = v_service.get_catalog_grounding_glossary(invoice)
+
+        # Проверяем, что в глоссарий попали позиции поставщика
+        self.assertIn("Вода Боржоми 0.33л", glossary)
+        self.assertIn("Coca-Cola 0.5л", glossary)
+
+        # Проверяем генерацию промпта с Catalog Grounding
+        prompt = build_system_prompt_with_glossary(glossary)
+        self.assertIn("CATALOG GROUNDING", prompt)
+        self.assertIn("- Вода Боржоми 0.33л", prompt)
+        self.assertIn("- Coca-Cola 0.5л", prompt)
+        self.assertIn("clean_name", prompt)
+
 
 
