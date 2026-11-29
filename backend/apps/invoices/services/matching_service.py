@@ -1,4 +1,5 @@
 import re
+import os
 import json
 import logging
 from typing import List, Dict, Any, Optional
@@ -56,6 +57,8 @@ def normalize_product_name(s: str) -> str:
     if not s:
         return ""
     s = s.lower().replace('ё', 'е')
+    # Отделяем единицы измерения от чисел (0.33л -> 0.33, 0.5л -> 0.5)
+    s = re.sub(r'(\d+(?:[.,]\d+)?)\s*(л|мл|кг|г|гр|шт|бут)\b', r'\1', s)
     # Заменяем знаки препинания на пробелы
     s = re.sub(r'["\'«»“”()\[\],.:;!/?\\_+\-*#%№@]', ' ', s)
     # Удаляем распространенные стоп-слова, юр. формы и тару
@@ -64,7 +67,8 @@ def normalize_product_name(s: str) -> str:
         'кг', 'гр', 'г', 'л', 'мл', 'шт', 'уп', 'кор', 'бан',
         'арт', 'артикул', 'код', 'сорт', 'кат', 'срт', 'категория',
         'блок', 'ящик', 'пакет', 'бутылка', 'бут', 'упак', 'пачка', 'пач',
-        'нетто', 'брутто', 'вес', 'весовой', 'охл', 'зам', 'с/м'
+        'нетто', 'брутто', 'вес', 'весовой', 'охл', 'зам', 'с/м',
+        'стекло', 'стекл', 'ст', 'пэт', 'ж/б', 'жб', 'жесть', 'тетрапак', 'тетра', 'вак', 'вакуум'
     }
     tokens = [w for w in s.split() if w not in stop_words and not (w.isdigit() and len(w) >= 4)]
     return ' '.join(tokens)
@@ -204,6 +208,20 @@ def score_catalog_item(
     if norm_prod and (norm_prod == norm_clean or norm_prod == norm_raw):
         return round(min(1.0, 1.0 * attr_mult), 3)
 
+    # 1.1 Точное совпадение за вычетом родовых категорий ("вода", "напиток", "сыр", "масло", "соус", "чай", "кофе")
+    # Например: 'боржоми 0 33' и 'вода боржоми 0 33' -> совпадение 98%
+    generic_words = {'вода', 'напиток', 'сыр', 'масло', 'чай', 'кофе', 'соус', 'лимонад', 'сок'}
+    set_prod = set(norm_prod.split())
+    set_clean = set(norm_clean.split()) if norm_clean else set()
+    set_raw = set(norm_raw.split()) if norm_raw else set()
+
+    if set_prod and (set_clean or set_raw):
+        diff_clean = set_prod ^ set_clean
+        diff_raw = set_prod ^ set_raw
+        if (diff_clean and diff_clean.issubset(generic_words) and (set_prod & set_clean)) or \
+           (diff_raw and diff_raw.issubset(generic_words) and (set_prod & set_raw)):
+            return round(min(1.0, 0.98 * attr_mult), 3)
+
     # 2. Проверка совпадения артикула iiko в тексте накладной
     prod_code = str(prod.get('code') or '').strip()
     if prod_code and len(prod_code) >= 3 and prod_code in raw_name:
@@ -224,12 +242,12 @@ def score_catalog_item(
         set_clean = fuzz.token_set_ratio(clean_name, prod_name)
         score_clean = max(w_clean, set_clean, sub_score * 100)
 
-    # 5. Метрики на raw_name (secondary, с небольшой скидкой на шум)
+    # 5. Метрики на raw_name
     score_raw = 0.0
     if raw_name:
         w_raw = fuzz.WRatio(raw_name, prod_name)
         set_raw = fuzz.token_set_ratio(raw_name, prod_name)
-        score_raw = max(w_raw, set_raw) * 0.90
+        score_raw = max(w_raw, set_raw)
 
     best = max(score_clean, score_raw)
     final_score = min(1.0, (best / 100.0) * attr_mult)
@@ -814,8 +832,18 @@ class InvoiceMatchingService:
                 })
 
         # 3-й Уровень: Семантический векторный поиск в pgvector
-        query_text = clean_name if clean_name else raw_name
-        vector_candidates = self._find_vector_candidates(query_text)
+        # Ищем и по clean_name, и по raw_name, чтобы не потерять бренды ("Боржоми", "Tassay", "Heinz")
+        vector_candidates = self._find_vector_candidates(clean_name) if clean_name else []
+        if raw_name and raw_name.lower() != clean_name.lower():
+            raw_vectors = self._find_vector_candidates(raw_name)
+            existing_v_ids = {v['id'] for v in vector_candidates}
+            for rv in raw_vectors:
+                if rv['id'] not in existing_v_ids:
+                    vector_candidates.append(rv)
+                else:
+                    for v in vector_candidates:
+                        if v['id'] == rv['id']:
+                            v['score'] = max(v['score'], rv['score'])
 
         # 4-й Уровень: Слияние через Reciprocal Rank Fusion (RRF)
         combined_candidates = compute_rrf_hybrid_scores(

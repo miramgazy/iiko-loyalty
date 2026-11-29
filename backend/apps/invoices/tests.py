@@ -677,5 +677,56 @@ class AdvancedInvoiceMatchingAndOCRTest(TestCase):
         self.assertEqual(resp.data["vectorized_products"], 1)
         self.assertFalse(resp.data["is_vectorized"])
 
+    @patch.object(InvoiceMatchingService, 'get_cached_products')
+    def test_borjomi_brand_preservation_and_matching(self, mock_get_products):
+        """
+        Проверка кейса пользователя:
+        В накладной: 'Боржоми 0,33 стекл'
+        Даже если OCR ошибочно очистил до 'минеральная вода':
+        1. validate_and_heal восстанавливает название бренда из raw_name
+        2. matching_service уверенно находит позицию в каталоге iiko ('Вода Боржоми 0.33л')
+        """
+        from apps.invoices.services.vision_service import validate_and_heal_extracted_data
+
+        # 1. Проверяем авто-восстановление бренда из гиперонима
+        raw_ocr_data = {
+            "invoice_number": "BORJ-01",
+            "items": [{
+                "num": 1,
+                "raw_name": "Боржоми 0,33 стекл",
+                "clean_name": "минеральная вода",
+                "raw_amount": 24.0,
+                "raw_price": 500.0,
+                "raw_sum": 12000.0,
+                "raw_unit": "бут"
+            }]
+        }
+        healed = validate_and_heal_extracted_data(raw_ocr_data)
+        item = healed["items"][0]
+        # clean_name должно восстановиться с сохранением бренда Боржоми
+        self.assertIn("Боржоми", item["clean_name"])
+
+        # 2. Проверяем сопоставление в каталоге iiko
+        borjomi_id = str(uuid.uuid4())
+        mock_get_products.return_value = [
+            {"id": str(uuid.uuid4()), "name": "Вода Tassay 0.5л", "code": "W01", "unit": "бут", "containers": []},
+            {"id": borjomi_id, "name": "Вода Боржоми 0.33л", "code": "BORJ01", "unit": "бут", "containers": []},
+            {"id": str(uuid.uuid4()), "name": "Coca-Cola 0.5л", "code": "CC01", "unit": "бут", "containers": []},
+        ]
+
+        service = InvoiceMatchingService(self.org)
+        res = service.match_item(
+            raw_name=item["raw_name"],
+            clean_name=item["clean_name"],
+            raw_amount=item["raw_amount"],
+            raw_price=item["raw_price"],
+            raw_sum=item["raw_sum"]
+        )
+
+        self.assertEqual(res["match_status"], InvoiceItem.MATCH_STATUS_GREEN)
+        self.assertEqual(res["product_id"], borjomi_id)
+        self.assertEqual(res["product_name"], "Вода Боржоми 0.33л")
+        self.assertGreaterEqual(res["confidence"], 0.85)
+
 
 
