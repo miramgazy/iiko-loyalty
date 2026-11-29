@@ -17,15 +17,38 @@
         </div>
       </div>
 
-      <div class="relative w-72">
-        <input
-          v-model="searchQuery"
-          @input="debounceSearch"
-          type="text"
-          placeholder="Поиск по поставщику или товару..."
-          class="w-full bg-slate-900 border border-slate-800 rounded-xl px-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-        />
-        <span class="absolute right-3 top-2.5 text-slate-500 text-xs">🔍</span>
+      <div class="flex items-center gap-3">
+        <div class="relative w-64">
+          <input
+            v-model="searchQuery"
+            @input="debounceSearch"
+            type="text"
+            placeholder="Поиск по поставщику или товару..."
+            class="w-full bg-slate-900 border border-slate-800 rounded-xl px-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+          />
+          <span class="absolute right-3 top-2.5 text-slate-500 text-xs">🔍</span>
+        </div>
+
+        <!-- Vectorization status badge and trigger button -->
+        <div class="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5">
+          <div class="flex flex-col text-right">
+            <span class="text-[10px] text-slate-400">Векторный поиск (pgvector):</span>
+            <span v-if="vectorStatus" class="text-xs font-mono font-bold" :class="vectorStatus.vectorized_products > 0 ? 'text-emerald-400' : 'text-amber-400'">
+              {{ vectorStatus.vectorized_products }} / {{ vectorStatus.total_products }} поз.
+            </span>
+            <span v-else class="text-xs text-slate-500">Загрузка...</span>
+          </div>
+          <button
+            @click="triggerVectorize"
+            :disabled="vectorizing"
+            class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+            title="Запустить векторизацию номенклатуры для умного семантического сопоставления"
+          >
+            <span v-if="vectorizing" class="animate-spin text-xs">⏳</span>
+            <span v-else>⚡</span>
+            <span>{{ vectorizing ? 'Синхронизация...' : 'Векторизовать' }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -109,6 +132,37 @@ const loading = ref(true)
 const searchQuery = ref('')
 let searchTimeout = null
 
+const vectorStatus = ref(null)
+const vectorizing = ref(false)
+
+async function loadVectorStatus() {
+  try {
+    const res = await api.get('/invoices/vectorize-catalog/', {
+      params: { organization_id: auth.currentOrgId }
+    })
+    vectorStatus.value = res.data
+  } catch (e) {
+    console.warn('Could not load vector status:', e)
+  }
+}
+
+async function triggerVectorize() {
+  vectorizing.value = true
+  try {
+    const res = await api.post('/invoices/vectorize-catalog/', {
+      organization_id: auth.currentOrgId
+    })
+    toast.success(res.data.message || 'Синхронизация и векторизация запущена!')
+    setTimeout(loadVectorStatus, 3000)
+    setTimeout(loadVectorStatus, 8000)
+  } catch (e) {
+    const err = e.response?.data?.error || 'Не удалось запустить векторизацию'
+    toast.error(err)
+  } finally {
+    vectorizing.value = false
+  }
+}
+
 async function loadAliases() {
   loading.value = true
   try {
@@ -148,5 +202,8 @@ function formatDate(iso) {
   return new Date(iso).toLocaleDateString('ru-RU')
 }
 
-onMounted(loadAliases)
+onMounted(() => {
+  loadAliases()
+  loadVectorStatus()
+})
 </script>

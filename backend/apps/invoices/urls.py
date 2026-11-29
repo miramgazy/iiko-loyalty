@@ -3,7 +3,8 @@ from rest_framework.routers import DefaultRouter
 from apps.invoices.views import (
     InvoiceUploadView, InvoiceViewSet, IikoStoresView,
     IikoSuppliersView, IikoProductsCatalogView,
-    SupplierProductAliasViewSet, TestVisionConnectionView
+    SupplierProductAliasViewSet, TestVisionConnectionView,
+    VectorizeCatalogView
 )
 
 router = DefaultRouter()
@@ -16,6 +17,7 @@ urlpatterns = [
     path('iiko/stores/', IikoStoresView.as_view(), name='invoice-iiko-stores'),
     path('suppliers/', IikoSuppliersView.as_view(), name='invoice-suppliers'),
     path('products-catalog/', IikoProductsCatalogView.as_view(), name='invoice-products-catalog'),
+    path('vectorize-catalog/', VectorizeCatalogView.as_view(), name='invoice-vectorize-catalog'),
     path('test-vision/', TestVisionConnectionView.as_view(), name='invoice-test-vision'),
     path('', include(router.urls)),
 ]

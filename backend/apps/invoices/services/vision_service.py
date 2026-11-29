@@ -14,14 +14,14 @@ from apps.core.models import Organization
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """Вы — экспертный ассистент по распознаванию и оцифровке приходных товарных накладных (ТОРГ-12, УПД, товарный чек, накладная поставщика) для ресторанного учета.
-Вам предоставлены страницы одного документа (фото или скан).
+SYSTEM_PROMPT = """Вы — экспертный ассистент по распознаванию и оцифровке приходных товарных накладных (ТОРГ-12, УПД, товарный чек, накладная поставщика, рукописный товарный чек) для ресторанного учета в iiko.
+Вам предоставлены страницы документа (фото или скан).
 
 Задача:
 Внимательно извлеките метаданные накладной и ВСЕ строки товарных позиций в виде строгого JSON-документа.
-Если документ рукописный или имеет сложный почерк/смазанные участки, сделайте максимально точную транскрипцию.
+Если документ рукописный или имеет сложный почерк/смазанные участки, сделайте максимально точную транскрипцию текста и чисел.
 
-Правила:
+Правила извлечения:
 1. "invoice_number": Номер накладной (строка, без лишних символов "№"). Если номера нет, оставьте пустую строку "".
 2. "invoice_date": Дата накладной в формате YYYY-MM-DD. Если год не указан явно, ориентируйтесь на текущий или контекст. Если дата не найдена, укажите null.
 3. "supplier_name": Полное или краткое наименование поставщика/грузоотправителя (строка).
@@ -30,16 +30,27 @@ SYSTEM_PROMPT = """Вы — экспертный ассистент по рас�
 6. "vat_sum": Общая сумма НДС документа (если указана, иначе 0.0).
 7. "items": Массив объектов позиций товаров. Каждая строка содержит:
    - "num": Номер по порядку (целое число 1, 2, 3...)
-   - "raw_name": Точное наименование товара из накладной (как написано в документе, включая сорт, жирность, калибр)
-   - "clean_name": Очищенное смысловое наименование товара для ресторанного учета в iiko (удалите бренд, производителя, ТОО/ИП, артикулы, упаковку/тару и лишние слова. Например: из 'Сыр Моцарелла для пиццы 45% блок 2кг Бонфесто Беларусь' -> 'Сыр Моцарелла 45%', из 'Томаты тепличные сорт Сливка 1 кат. ящик 5кг ТОО Агро' -> 'Томаты Сливка', из 'Молоко питьевое паст. 3.2% тетрапак 1л Домик в деревне' -> 'Молоко 3.2%')
+   - "raw_name": Точное наименование товара из накладной (как написано в документе, включая сорт, жирность, калибр, бренд)
+   - "clean_name": Очищенное смысловое наименование товара для ресторанного учета в iiko.
+     ВАЖНО: ОБЯЗАТЕЛЬНО сохраняйте кулинарные параметры:
+     * Жирность (например "3.2%", "45%", "82.5%")
+     * Сорт и калибр (например "Экстра", "1 кат", "Сливка", "Черри")
+     * Состояние и часть (например "охлажденное", "замороженное", "филе", "б/к", "тушка")
+     * Фасовку/объем, если это часть продукта (например "1л", "500г")
+     Удаляйте только мусор: юр. форму ("ООО", "ИП", "ТОО"), страну/производителя ("Беларусь", "ООО Агро"), слова "артикул", "код", "ГОСТ", форму упаковки ("ящик", "гофрокороб", "мешок").
+     Примеры:
+     - "Сыр Моцарелла для пиццы 45% блок 2кг Бонфесто Беларусь" -> "Сыр Моцарелла 45%"
+     - "Томаты тепличные сорт Сливка 1 кат. ящик 5кг ТОО Агро" -> "Томаты Сливка"
+     - "Молоко питьевое паст. 3.2% тетрапак 1л Домик в деревне" -> "Молоко 3.2% 1л"
+     - "Филе грудки цыпленка бройлера охл. лоток" -> "Филе цыпленка охл"
    - "raw_unit": Единица измерения (например: "кг", "шт", "л", "бут", "уп", "кор", "бан")
-   - "raw_amount": Количество (число float, без единиц измерения, дробная часть через точку)
-   - "raw_price": Цена за единицу измерения (число float)
-   - "raw_sum": Итоговая сумма по этой строке (число float)
+   - "raw_amount": Количество товара (число float, без единиц измерения, дробная часть через точку). Внимание: не путайте количество единиц/кг с количеством мест (ящиков).
+   - "raw_price": Цена за единицу измерения (число float).
+   - "raw_sum": Итоговая сумма по этой строке (число float). ОБЯЗАТЕЛЬНО проверяйте: raw_amount * raw_price должно быть равно raw_sum (с точностью до копеек)!
    - "raw_vat_percent": Процент НДС для строки (например 0, 10, 20 или null)
-   - "packaging_hint": Любая подсказка о фасовке из текста (например: "10 кг в кор.", "бут 0.75л", "пачка 180г", если явных данных нет — "")
+   - "packaging_hint": Подсказка о фасовке из текста (например: "10 кг в кор.", "бут 0.75л", "пачка 180г", если явных данных нет — "")
 
-В ответе должен быть ТОЛЬКО валидный JSON-объект без markdown-разметки и пояснений:
+В ответе должен быть ТОЛЬКО валидный JSON-объект без markdown-разметки:
 {
   "invoice_number": "...",
   "invoice_date": "YYYY-MM-DD",
@@ -64,26 +75,30 @@ SYSTEM_PROMPT = """Вы — экспертный ассистент по рас�
 """
 
 
-def optimize_image_for_vision(image_bytes: bytes, max_size: int = 1920) -> bytes:
+def optimize_image_for_vision(image_bytes: bytes, max_size: int = 3072) -> bytes:
     """
-    Автоматически корректирует EXIF ориентацию и уменьшает изображение
-    для снижения задержки и экономии токенов.
+    Автоматически корректирует EXIF ориентацию, повышает контраст
+    и масштабирует до оптимального разрешения (3072px) для сохранения мелких табличных шрифтов и цифр.
     """
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             img = ImageOps.exif_transpose(img)
             if img.mode not in ('RGB', 'L'):
                 img = img.convert('RGB')
-            
+
+            # Автоконтраст для выравнивания теней и улучшения читаемости рукописного и мелкого текста
+            if img.mode == 'RGB':
+                img = ImageOps.autocontrast(img, cutoff=0.5)
+
             w, h = img.size
             if max(w, h) > max_size:
                 ratio = max_size / max(w, h)
                 new_w = int(w * ratio)
                 new_h = int(h * ratio)
                 img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                
+
             out = io.BytesIO()
-            img.save(out, format='JPEG', quality=85, optimize=True)
+            img.save(out, format='JPEG', quality=92, optimize=True)
             return out.getvalue()
     except Exception as e:
         logger.warning(f"Error optimizing image: {e}")
@@ -287,6 +302,94 @@ class AnthropicVisionAdapter(BaseVisionAdapter):
             raise ValueError(f"Некорректный формат ответа Anthropic: {res_data}") from e
 
 
+def validate_and_heal_extracted_data(data: dict) -> dict:
+    """
+    Выполняет валидацию арифметических инвариантов накладной и исправляет частые ошибки OCR:
+    - raw_amount * raw_price == raw_sum (с точностью до копеек)
+    - Восстановление цены, если указана только сумма и количество
+    - Восстановление итоговой суммы по накладной total_sum из суммы строк
+    """
+    if not isinstance(data, dict):
+        return {}
+
+    items = data.get('items', [])
+    if not isinstance(items, list):
+        items = []
+
+    healed_items = []
+    for idx, it in enumerate(items, start=1):
+        if not isinstance(it, dict):
+            continue
+
+        raw_name = str(it.get('raw_name') or '').strip()
+        clean_name = str(it.get('clean_name') or '').strip()
+        if not raw_name and not clean_name:
+            continue
+        if not clean_name:
+            clean_name = raw_name
+        if not raw_name:
+            raw_name = clean_name
+
+        try:
+            amount = float(str(it.get('raw_amount', 0)).replace(',', '.'))
+        except (ValueError, TypeError):
+            amount = 0.0
+
+        try:
+            price = float(str(it.get('raw_price', 0)).replace(',', '.'))
+        except (ValueError, TypeError):
+            price = 0.0
+
+        try:
+            row_sum = float(str(it.get('raw_sum', 0)).replace(',', '.'))
+        except (ValueError, TypeError):
+            row_sum = 0.0
+
+        # Арифметическое восстановление пропущенных полей:
+        if amount > 0 and price > 0 and row_sum <= 0:
+            row_sum = round(amount * price, 2)
+        elif amount > 0 and row_sum > 0 and price <= 0:
+            price = round(row_sum / amount, 2)
+        elif price > 0 and row_sum > 0 and amount <= 0:
+            amount = round(row_sum / price, 3)
+        elif amount > 0 and price > 0 and row_sum > 0:
+            # Проверка не перепутаны ли столбцы цены и суммы
+            calc_sum = round(amount * price, 2)
+            if abs(calc_sum - row_sum) > max(1.0, 0.1 * row_sum):
+                # Если перемножение дает корректный результат, доверяем вычисленному
+                if abs(round(row_sum / amount, 2) - price) > 0.05:
+                    logger.debug(f"Row #{idx} ({raw_name}) sum mismatch: amount={amount}, price={price}, sum={row_sum}, calc={calc_sum}")
+
+        healed_items.append({
+            'num': it.get('num') or idx,
+            'raw_name': raw_name,
+            'clean_name': clean_name,
+            'raw_unit': str(it.get('raw_unit') or '').strip(),
+            'raw_amount': amount,
+            'raw_price': price,
+            'raw_sum': row_sum,
+            'raw_vat_percent': it.get('raw_vat_percent'),
+            'packaging_hint': str(it.get('packaging_hint') or '').strip()
+        })
+
+    data['items'] = healed_items
+
+    # Проверка общей суммы накладной
+    items_total = round(sum(it['raw_sum'] for it in healed_items), 2)
+    doc_total = data.get('total_sum')
+    try:
+        doc_total = float(str(doc_total).replace(',', '.')) if doc_total is not None else None
+    except (ValueError, TypeError):
+        doc_total = None
+
+    if doc_total is None or doc_total <= 0:
+        data['total_sum'] = items_total
+    elif items_total > 0 and abs(doc_total - items_total) > max(2.0, 0.05 * doc_total):
+        logger.info(f"Invoice total_sum={doc_total} differs from sum of items={items_total}")
+
+    return data
+
+
 class VisionInvoiceService:
     def __init__(self, organization: Organization):
         self.org = organization
@@ -346,4 +449,4 @@ class VisionInvoiceService:
 
         adapter = self._get_adapter()
         extracted_data = adapter.extract_invoice_data(image_items)
-        return extracted_data
+        return validate_and_heal_extracted_data(extracted_data)

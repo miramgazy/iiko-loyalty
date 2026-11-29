@@ -508,4 +508,174 @@ class InvoiceApiTest(APITestCase):
         self.assertEqual(ser.data["iiko_product_unit"], "шт")
 
 
+class AdvancedInvoiceMatchingAndOCRTest(TestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name="Smart Food Org", slug="smart-food-org")
+        self.client = APIClient()
+        self.user = User.objects.create_user(username="chef@test.com", email="chef@test.com", password="password123")
+        UserOrganization.objects.create(user=self.user, organization=self.org, role='admin')
+        self.client.force_authenticate(user=self.user)
+
+    def test_extract_food_attributes(self):
+        from apps.invoices.services.matching_service import extract_food_attributes
+
+        attrs_milk = extract_food_attributes("Молоко пастеризованное 3.2% 1л Домик в деревне")
+        self.assertEqual(attrs_milk.get("fat_percent"), 3.2)
+        self.assertEqual(attrs_milk.get("volume_ml"), 1000.0)
+
+        attrs_cream = extract_food_attributes("Сливки кулинарные 33% 500мл")
+        self.assertEqual(attrs_cream.get("fat_percent"), 33.0)
+        self.assertEqual(attrs_cream.get("volume_ml"), 500.0)
+
+        attrs_chicken = extract_food_attributes("Филе грудки цыпленка охл лоток 2кг")
+        self.assertEqual(attrs_chicken.get("meat_part"), "филе")
+        self.assertEqual(attrs_chicken.get("state"), "chilled")
+        self.assertEqual(attrs_chicken.get("weight_g"), 2000.0)
+
+        attrs_frozen = extract_food_attributes("Бедро индейки с/м монолит")
+        self.assertEqual(attrs_frozen.get("meat_part"), "бедро")
+        self.assertEqual(attrs_frozen.get("state"), "frozen")
+
+    def test_attribute_guard_compatibility(self):
+        from apps.invoices.services.matching_service import (
+            extract_food_attributes, check_attribute_compatibility
+        )
+
+        q_attrs = extract_food_attributes("Молоко 3.2%")
+        cand_32 = extract_food_attributes("Молоко питьевое 3.2% 1л")
+        cand_25 = extract_food_attributes("Молоко пастеризованное 2.5% 1л")
+
+        # Совпадение жирности дает бонус
+        mult_match = check_attribute_compatibility(q_attrs, cand_32)
+        self.assertGreater(mult_match, 1.0)
+
+        # Конфликт жирности дает сильный штраф
+        mult_conflict = check_attribute_compatibility(q_attrs, cand_25)
+        self.assertLessEqual(mult_conflict, 0.3)
+
+        # Конфликт состояния (охл vs зам)
+        q_chilled = extract_food_attributes("Филе куриное охл")
+        c_frozen = extract_food_attributes("Филе куриное зам")
+        mult_state = check_attribute_compatibility(q_chilled, c_frozen)
+        self.assertLessEqual(mult_state, 0.4)
+
+        # Конфликт части разделки (филе vs бедро)
+        c_thigh = extract_food_attributes("Бедро куриное охл")
+        mult_part = check_attribute_compatibility(q_chilled, c_thigh)
+        self.assertLessEqual(mult_part, 0.3)
+
+    def test_rrf_hybrid_fusion(self):
+        from apps.invoices.services.matching_service import compute_rrf_hybrid_scores
+
+        lexical = [
+            {"id": "id-1", "name": "Сыр Моцарелла 45%", "score": 0.95, "unit": "кг", "containers": []},
+            {"id": "id-2", "name": "Сыр Гауда 45%", "score": 0.60, "unit": "кг", "containers": []},
+        ]
+        vector = [
+            {"id": "id-1", "name": "Сыр Моцарелла 45%", "score": 0.92, "unit": "кг", "containers": []},
+            {"id": "id-3", "name": "Сыр Российский", "score": 0.70, "unit": "кг", "containers": []},
+        ]
+
+        query_attrs = {"fat_percent": 45.0}
+        combined = compute_rrf_hybrid_scores(lexical, vector, query_attrs)
+
+        # id-1 есть в обоих источниках -> должен быть на 1-м месте с высокой уверенностью
+        self.assertEqual(combined[0]["id"], "id-1")
+        self.assertEqual(combined[0]["source"], "hybrid_rrf")
+        self.assertGreaterEqual(combined[0]["score"], 0.85)
+
+    def test_validate_and_heal_extracted_data(self):
+        from apps.invoices.services.vision_service import validate_and_heal_extracted_data
+
+        raw_llm_data = {
+            "invoice_number": "123",
+            "total_sum": 0.0,
+            "items": [
+                {
+                    "num": 1,
+                    "raw_name": "Томаты свежие",
+                    "clean_name": "",
+                    "raw_amount": 5.0,
+                    "raw_price": 600.0,
+                    "raw_sum": 0.0  # Пропущенная сумма
+                },
+                {
+                    "num": 2,
+                    "raw_name": "Огурцы тепличные",
+                    "clean_name": "Огурцы",
+                    "raw_amount": 10.0,
+                    "raw_price": 0.0,  # Пропущенная цена
+                    "raw_sum": 4500.0
+                }
+            ]
+        }
+
+        healed = validate_and_heal_extracted_data(raw_llm_data)
+
+        # Строка 1: сумма должна быть вычислена как 5 * 600 = 3000.0
+        self.assertEqual(healed["items"][0]["raw_sum"], 3000.0)
+        self.assertEqual(healed["items"][0]["clean_name"], "Томаты свежие")
+
+        # Строка 2: цена должна быть вычислена как 4500 / 10 = 450.0
+        self.assertEqual(healed["items"][1]["raw_price"], 450.0)
+
+        # Итоговая сумма документа должна быть 3000 + 4500 = 7500.0
+        self.assertEqual(healed["total_sum"], 7500.0)
+
+    @patch.object(InvoiceMatchingService, '_rerank_with_llm')
+    @patch.object(InvoiceMatchingService, 'get_cached_products')
+    def test_llm_reranker_promotes_candidate(self, mock_get_products, mock_rerank):
+        cand1_id = str(uuid.uuid4())
+        cand2_id = str(uuid.uuid4())
+        # Два близких кандидата в желтой зоне (оба имеют схожесть ~0.65)
+        mock_get_products.return_value = [
+            {"id": cand1_id, "name": "Томаты кубанские сорт 1", "code": "01", "unit": "кг", "containers": []},
+            {"id": cand2_id, "name": "Томаты астраханские грунтовые", "code": "02", "unit": "кг", "containers": []},
+        ]
+        # LLM выбирает кандидата 2 ("Томаты астраханские грунтовые")
+        mock_rerank.return_value = {
+            "selected_index": 2,
+            "confidence": 0.96,
+            "reason": "Точное совпадение по происхождению"
+        }
+
+        service = InvoiceMatchingService(self.org)
+        res = service.match_item(
+            raw_name="Томаты полевые астрахань ящик 5кг",
+            clean_name="Томаты полевые",
+            raw_amount=5.0,
+            raw_price=800.0,
+            raw_sum=4000.0
+        )
+
+        self.assertEqual(res["match_status"], InvoiceItem.MATCH_STATUS_GREEN)
+        self.assertEqual(res["product_id"], cand2_id)
+        self.assertEqual(res["match_source"], "llm_rerank")
+        self.assertGreaterEqual(res["confidence"], 0.88)
+
+    def test_vectorize_catalog_api_status(self):
+        # Создаем тестовую эмбеддинг запись
+        IikoProductEmbedding.objects.create(
+            organization=self.org,
+            iiko_product_id=uuid.uuid4(),
+            name="Томаты Черри",
+            embedding=[0.1] * 768
+        )
+        IikoProductEmbedding.objects.create(
+            organization=self.org,
+            iiko_product_id=uuid.uuid4(),
+            name="Огурцы",
+            embedding=None
+        )
+
+        resp = self.client.get(
+            "/api/invoices/vectorize-catalog/",
+            {"organization_id": self.org.id}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["total_products"], 2)
+        self.assertEqual(resp.data["vectorized_products"], 1)
+        self.assertFalse(resp.data["is_vectorized"])
+
+
 

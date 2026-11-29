@@ -13,7 +13,7 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from apps.core.models import Organization, Employee
 from apps.accounts.permissions import IsAccountantOrAdmin
 from apps.loyalty.services import IikoServerAuthService
-from apps.invoices.models import Invoice, InvoiceImage, InvoiceItem, SupplierProductAlias
+from apps.invoices.models import Invoice, InvoiceImage, InvoiceItem, SupplierProductAlias, IikoProductEmbedding
 from apps.invoices.serializers import (
     InvoiceListSerializer, InvoiceDetailSerializer, InvoiceItemSerializer,
     SupplierProductAliasSerializer
@@ -24,6 +24,7 @@ from apps.invoices.services.supplier_service import IikoSupplierService
 from apps.invoices.services.matching_service import InvoiceMatchingService, normalize_product_name, resolve_measure_unit_name
 from apps.invoices.services.iiko_invoice_service import IikoIncomingInvoiceService
 from apps.invoices.services.vision_service import GeminiVisionAdapter, OpenAIVisionAdapter, AnthropicVisionAdapter
+from apps.invoices.services.embedding_service import EmbeddingService
 
 logger = logging.getLogger(__name__)
 
@@ -634,3 +635,41 @@ class TestVisionConnectionView(APIView):
                 "success": False,
                 "error": f"Ошибка соединения: {str(e)}"
             }, status=status.HTTP_400_BAD_REQUEST)
+
+
+class VectorizeCatalogView(APIView):
+    """
+    POST: Запуск фоновой синхронизации и векторизации каталога товаров организации для pgvector.
+    GET: Получение статуса векторизации каталога (всего товаров, векторизовано, статус API).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        org = get_current_organization(request)
+        emb_service = EmbeddingService(org)
+
+        total_count = IikoProductEmbedding.objects.filter(organization=org).count()
+        vectorized_count = IikoProductEmbedding.objects.filter(
+            organization=org,
+            embedding__isnull=False
+        ).count()
+
+        return Response({
+            "organization_id": org.id,
+            "total_products": total_count,
+            "vectorized_products": vectorized_count,
+            "is_vectorized": total_count > 0 and vectorized_count == total_count,
+            "embedding_configured": emb_service.is_configured(),
+            "provider": org.vision_llm_provider or "gemini",
+            "model": org.vision_llm_model or "gemini-2.5-flash"
+        })
+
+    def post(self, request):
+        org = get_current_organization(request)
+        from apps.invoices.tasks import sync_and_vectorize_organization_task
+
+        sync_and_vectorize_organization_task.delay(org.id)
+        return Response({
+            "status": "started",
+            "message": f"Синхронизация и векторизация номенклатуры для '{org.name}' запущена в фоновом режиме"
+        }, status=status.HTTP_202_ACCEPTED)

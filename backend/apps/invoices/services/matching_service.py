@@ -1,4 +1,5 @@
 import re
+import json
 import logging
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
@@ -69,49 +70,264 @@ def normalize_product_name(s: str) -> str:
     return ' '.join(tokens)
 
 
-def score_catalog_item(clean_name: str, raw_name: str, norm_clean: str, norm_raw: str, prod: Dict[str, Any]) -> float:
+def extract_food_attributes(text: str) -> Dict[str, Any]:
+    """
+    Извлекает жесткие кулинарные и физические атрибуты товара:
+    - Процент жирности (например: 3.2%, 2.5%, 33%, 82.5%)
+    - Объем или вес (в мл или граммах)
+    - Состояние (охлажденное vs замороженное)
+    - Часть мяса/птицы (филе, бедро, голень, фарш и т.д.)
+    """
+    if not text:
+        return {}
+    t = text.lower().replace('ё', 'е')
+    attrs = {}
+
+    # 1. Жирность (%)
+    fat_match = re.search(r'(\d+(?:[.,]\d+)?)\s*%', t)
+    if fat_match:
+        try:
+            attrs['fat_percent'] = float(fat_match.group(1).replace(',', '.'))
+        except ValueError:
+            pass
+
+    # 2. Объем / вес в мл или граммах
+    vol_match = re.search(r'\b(\d+(?:[.,]\d+)?)\s*(л|мл|кг|г|гр)\b', t)
+    if vol_match:
+        try:
+            val = float(vol_match.group(1).replace(',', '.'))
+            u = vol_match.group(2)
+            if u == 'л':
+                attrs['volume_ml'] = round(val * 1000.0, 1)
+            elif u == 'мл':
+                attrs['volume_ml'] = round(val, 1)
+            elif u == 'кг':
+                attrs['weight_g'] = round(val * 1000.0, 1)
+            elif u in ('г', 'гр'):
+                attrs['weight_g'] = round(val, 1)
+        except ValueError:
+            pass
+
+    # 3. Физическое состояние
+    if re.search(r'\b(охл|охлажден\w*)\b', t):
+        attrs['state'] = 'chilled'
+    elif re.search(r'\b(зам|заморож\w*|с/м|св/м|свежеморож\w*)\b', t):
+        attrs['state'] = 'frozen'
+
+    # 4. Часть разделки мяса / птицы
+    parts = ['филе', 'фарш', 'бедро', 'голень', 'крыло', 'тушка', 'грудка', 'окорок', 'шея', 'вырезка', 'лопатка']
+    for p in parts:
+        if re.search(r'\b' + p + r'\w*\b', t):
+            attrs['meat_part'] = p
+            break
+
+    return attrs
+
+
+def check_attribute_compatibility(query_attrs: Dict[str, Any], cand_attrs: Dict[str, Any]) -> float:
+    """
+    Attribute Guard: Вычисляет коэффициент совместимости атрибутов (0.2 .. 1.2):
+    - Несовпадение жирности (3.2% vs 2.5%) -> штраф 0.25
+    - Несовпадение состояния (охл vs заморозка) -> штраф 0.35
+    - Несовпадение части мяса (филе vs бедро) -> штраф 0.25
+    - Совпадение жирности -> бонус 1.15
+    - Совпадение части мяса -> бонус 1.10
+    """
+    multiplier = 1.0
+
+    # Проверка жирности
+    q_fat = query_attrs.get('fat_percent')
+    c_fat = cand_attrs.get('fat_percent')
+    if q_fat is not None and c_fat is not None:
+        if abs(q_fat - c_fat) > 0.1:
+            return 0.25  # Жесткий конфликт жирности
+        else:
+            multiplier *= 1.15
+
+    # Проверка состояния
+    q_state = query_attrs.get('state')
+    c_state = cand_attrs.get('state')
+    if q_state and c_state:
+        if q_state != c_state:
+            return 0.35  # Жесткий конфликт: охлажденное vs замороженное
+        else:
+            multiplier *= 1.05
+
+    # Проверка части мяса
+    q_part = query_attrs.get('meat_part')
+    c_part = cand_attrs.get('meat_part')
+    if q_part and c_part:
+        if q_part != c_part:
+            return 0.25  # Жесткий конфликт: филе vs бедро
+        else:
+            multiplier *= 1.10
+
+    # Проверка фасовки (если оба явно указали объем/вес)
+    q_vol = query_attrs.get('volume_ml')
+    c_vol = cand_attrs.get('volume_ml')
+    if q_vol and c_vol and abs(q_vol - c_vol) > 50:
+        multiplier *= 0.70
+
+    q_wt = query_attrs.get('weight_g')
+    c_wt = cand_attrs.get('weight_g')
+    if q_wt and c_wt and abs(q_wt - c_wt) > 50:
+        multiplier *= 0.70
+
+    return round(multiplier, 3)
+
+
+def score_catalog_item(
+    clean_name: str,
+    raw_name: str,
+    norm_clean: str,
+    norm_raw: str,
+    query_attrs: Dict[str, Any],
+    prod: Dict[str, Any]
+) -> float:
     """
     Вычисляет оценку схожести (0.0..1.0) между товаром из накладной и позицией каталога iiko.
-    Приоритет отдается очищенному смысловому наименованию clean_name.
+    Применяет Attribute Guard для предотвращения путаницы параметров (жирность, сорт, вид разделки).
     """
     prod_name = prod.get('name', '')
     if not prod_name:
         return 0.0
 
     norm_prod = normalize_product_name(prod_name)
+    cand_attrs = extract_food_attributes(prod_name)
+    attr_mult = check_attribute_compatibility(query_attrs, cand_attrs)
+
+    # Если есть жесткий конфликт атрибутов (жирность/состояние), сразу сбрасываем оценку
+    if attr_mult < 0.4:
+        return round(0.20 * attr_mult, 3)
 
     # 1. Точное совпадение после нормализации
     if norm_prod and (norm_prod == norm_clean or norm_prod == norm_raw):
-        return 1.0
+        return round(min(1.0, 1.0 * attr_mult), 3)
 
-    # 2. Полное вхождение подстроки (например "сыр моцарелла" полностью входит в "сыр моцарелла 45%")
-    if norm_prod and len(norm_prod) >= 4:
-        if (norm_clean and norm_prod in norm_clean) or (norm_raw and norm_prod in norm_raw):
-            return 0.95
-        if norm_clean and norm_clean in norm_prod:
-            return 0.92
+    # 2. Проверка совпадения артикула iiko в тексте накладной
+    prod_code = str(prod.get('code') or '').strip()
+    if prod_code and len(prod_code) >= 3 and prod_code in raw_name:
+        return round(min(1.0, 0.98 * attr_mult), 3)
 
-    # 3. Метрики на clean_name (primary)
+    # 3. Совпадение подстроки для составных названий (не менее 2 слов)
+    tokens_prod = norm_prod.split()
+    tokens_clean = norm_clean.split()
+    sub_score = 0.0
+    if len(tokens_prod) >= 2 and len(tokens_clean) >= 2:
+        if norm_prod in norm_clean or norm_clean in norm_prod:
+            sub_score = 0.92
+
+    # 4. Метрики на clean_name (primary)
     score_clean = 0.0
     if clean_name:
         w_clean = fuzz.WRatio(clean_name, prod_name)
         set_clean = fuzz.token_set_ratio(clean_name, prod_name)
-        score_clean = max(w_clean, set_clean)
+        score_clean = max(w_clean, set_clean, sub_score * 100)
 
-    # 4. Метрики на raw_name (secondary, с небольшой скидкой на шум)
+    # 5. Метрики на raw_name (secondary, с небольшой скидкой на шум)
     score_raw = 0.0
     if raw_name:
         w_raw = fuzz.WRatio(raw_name, prod_name)
         set_raw = fuzz.token_set_ratio(raw_name, prod_name)
         score_raw = max(w_raw, set_raw) * 0.90
 
-    # 5. Проверка совпадения артикула iiko в тексте накладной
-    prod_code = str(prod.get('code') or '').strip()
-    if prod_code and len(prod_code) >= 3 and prod_code in raw_name:
-        return 0.98
-
     best = max(score_clean, score_raw)
-    return round(best / 100.0, 3)
+    final_score = min(1.0, (best / 100.0) * attr_mult)
+    return round(final_score, 3)
+
+
+def compute_rrf_hybrid_scores(
+    lexical_candidates: List[Dict[str, Any]],
+    vector_candidates: List[Dict[str, Any]],
+    query_attrs: Dict[str, Any],
+    k: int = 60
+) -> List[Dict[str, Any]]:
+    """
+    Объединяет кандидатов лексического и векторного поиска по алгоритму Reciprocal Rank Fusion (RRF):
+    RRF(d) = sum( 1 / (k + rank_i) )
+    С учетом Attribute Guard и бонуса за одновременное вхождение в оба источника.
+    """
+    # Сортируем списки по исходному скору
+    lex_sorted = sorted(lexical_candidates, key=lambda x: x.get('score', 0.0), reverse=True)
+    vec_sorted = sorted(vector_candidates, key=lambda x: x.get('score', 0.0), reverse=True)
+
+    pool: Dict[str, Dict[str, Any]] = {}
+
+    for rank, item in enumerate(lex_sorted, start=1):
+        pid = item['id']
+        pool[pid] = {
+            'item': item,
+            'lex_rank': rank,
+            'vec_rank': None,
+            'lex_score': item.get('score', 0.0),
+            'vec_score': 0.0,
+            'containers': item.get('containers') or []
+        }
+
+    for rank, item in enumerate(vec_sorted, start=1):
+        pid = item['id']
+        if pid in pool:
+            pool[pid]['vec_rank'] = rank
+            pool[pid]['vec_score'] = item.get('score', 0.0)
+        else:
+            pool[pid] = {
+                'item': item,
+                'lex_rank': None,
+                'vec_rank': rank,
+                'lex_score': 0.0,
+                'vec_score': item.get('score', 0.0),
+                'containers': item.get('containers') or []
+            }
+
+    # Максимальный теоретический RRF балл (ранг 1 в обоих источниках): 2 / (k + 1)
+    max_theoretical_rrf = (1.0 / (k + 1)) + (1.0 / (k + 1))
+
+    results = []
+    for pid, data in pool.items():
+        base_item = data['item']
+        lex_rank = data['lex_rank']
+        vec_rank = data['vec_rank']
+        lex_score = data['lex_score']
+        vec_score = data['vec_score']
+
+        rrf = 0.0
+        if lex_rank is not None:
+            rrf += 1.0 / (k + lex_rank)
+        if vec_rank is not None:
+            rrf += 1.0 / (k + vec_rank)
+
+        norm_rrf = min(1.0, rrf / max_theoretical_rrf)
+        in_both = (lex_rank is not None and vec_rank is not None)
+
+        if in_both:
+            # Синергия двух источников
+            source = 'hybrid_rrf'
+            blended = max(norm_rrf, max(lex_score, vec_score) * 1.05)
+        elif lex_rank is not None:
+            source = 'fuzzy'
+            blended = max(norm_rrf, lex_score)
+        else:
+            source = 'vector'
+            blended = max(norm_rrf, vec_score)
+
+        # Применяем Attribute Guard
+        cand_attrs = extract_food_attributes(base_item.get('name', ''))
+        attr_mult = check_attribute_compatibility(query_attrs, cand_attrs)
+
+        final_score = min(1.0, round(blended * attr_mult, 3))
+
+        results.append({
+            'id': pid,
+            'name': base_item.get('name', ''),
+            'code': base_item.get('code') or '',
+            'unit': base_item.get('unit') or 'кг',
+            'containers': data['containers'],
+            'score': final_score,
+            'source': source
+        })
+
+    results.sort(key=lambda x: x['score'], reverse=True)
+    return results
 
 
 class InvoiceMatchingService:
@@ -418,6 +634,81 @@ class InvoiceMatchingService:
             logger.warning(f"Vector search failed for org {self.org.id}: {e}")
             return []
 
+    def _rerank_with_llm(
+        self,
+        raw_name: str,
+        clean_name: str,
+        candidates: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Использует быструю LLM (Gemini 2.5 Flash / GPT-4o-mini) как Cross-Encoder Reranker
+        для разрешения неоднозначных и спорных совпадений между топ-кандидатами.
+        """
+        api_key = (
+            self.org.vision_llm_api_key
+            or os.environ.get('GEMINI_API_KEY')
+            or os.environ.get('OPENAI_API_KEY')
+        )
+        if not api_key or not candidates:
+            return None
+
+        provider = (self.org.vision_llm_provider or 'gemini').lower()
+        model = self.org.vision_llm_model or ('gemini-2.5-flash' if provider == 'gemini' else 'gpt-4o-mini')
+        base_url = (self.org.vision_llm_base_url or '').rstrip('/')
+
+        cand_descriptions = []
+        for idx, c in enumerate(candidates, start=1):
+            unit = c.get('unit') or 'кг'
+            cand_descriptions.append(f"[{idx}] \"{c['name']}\" (ед.изм: {unit})")
+
+        prompt = (
+            f"Вы — кулинарный эксперт и товаровед по ресторанному учету (iiko).\n"
+            f"Сопоставьте товар из товарной накладной с позицией каталога ресторана.\n\n"
+            f"Товар из накладной: \"{raw_name}\" (очищенное наименование: \"{clean_name}\")\n\n"
+            f"Кандидаты из каталога ресторана:\n"
+            + "\n".join(cand_descriptions) + "\n\n"
+            f"Правила выбора:\n"
+            f"1. Выберите номер (от 1 до {len(candidates)}), который ТОЧНО соответствует товару по кулинарному назначению, сорту, жирности и виду разделки.\n"
+            f"2. Если ни один вариант точно не подходит — укажите selected_index: 0.\n"
+            f"3. Ответ верните СТРОГО в формате JSON:\n"
+            f"{{\"selected_index\": 1, \"confidence\": 0.95, \"reason\": \"Краткая причина выбора\"}}"
+        )
+
+        try:
+            if provider == 'openai':
+                url = f"{base_url}/chat/completions" if base_url else "https://api.openai.com/v1/chat/completions"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"}
+                }
+                with httpx.Client(timeout=8.0) as client:
+                    resp = client.post(url, json=payload, headers=headers)
+                    if resp.status_code == 200:
+                        content = resp.json()["choices"][0]["message"]["content"]
+                        return json.loads(content)
+            else:
+                # Gemini
+                url = (
+                    f"{base_url}/v1beta/models/{model}:generateContent?key={api_key}"
+                    if base_url
+                    else f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+                )
+                payload = {
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"}
+                }
+                with httpx.Client(timeout=8.0) as client:
+                    resp = client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        return json.loads(text)
+        except Exception as e:
+            logger.warning(f"LLM reranking call failed for '{raw_name}': {e}")
+            return None
+
     def match_item(
         self,
         raw_name: str,
@@ -430,21 +721,18 @@ class InvoiceMatchingService:
     ) -> Dict[str, Any]:
         """
         Сопоставляет строку документа со справочником iiko.
-        Использует приоритет очищенного имени (clean_name), базу знаний и взвешенный алгоритм RapidFuzz.
-        Возвращает:
-        - match_status: 'green' | 'yellow' | 'red'
-        - match_source: 'knowledge_base' | 'fuzzy' | 'manual'
-        - confidence: float 0..1
-        - product_id, product_name, product_code
-        - packaging_coefficient
-        - container_id, container_name
-        - candidates: список топ-5 похожих вариантов
+        Использует:
+        1. Базу знаний поставщика (exact match по нормализованным алиасам)
+        2. Attribute Guard (проверка жирности, объема, заморозки/охлаждения, части туши)
+        3. Гибридный поиск (RapidFuzz + pgvector с Reciprocal Rank Fusion)
+        4. LLM-as-a-Reranker для спорных позиций
         """
         raw_name = (raw_name or "").strip()
         clean_name = (clean_name or "").strip()
 
         norm_raw = normalize_product_name(raw_name)
         norm_clean = normalize_product_name(clean_name) if clean_name else norm_raw
+        query_attrs = extract_food_attributes(f"{clean_name} {raw_name}")
 
         # 1-й Уровень: База знаний (Exact Match по алиасам для поставщика)
         alias_query = SupplierProductAlias.objects.filter(organization=self.org)
@@ -503,7 +791,7 @@ class InvoiceMatchingService:
             raw_amount, raw_price, raw_sum, packaging_coeff
         )
 
-        # 2-й Уровень: Умный поиск по каталогу iiko (RapidFuzz WRatio + token_set_ratio)
+        # 2-й Уровень: Лексический поиск с Attribute Guard
         scored_candidates = []
         for prod in catalog:
             score = score_catalog_item(
@@ -511,6 +799,7 @@ class InvoiceMatchingService:
                 raw_name=raw_name,
                 norm_clean=norm_clean,
                 norm_raw=norm_raw,
+                query_attrs=query_attrs,
                 prod=prod
             )
             if score >= 0.35:
@@ -528,27 +817,42 @@ class InvoiceMatchingService:
         query_text = clean_name if clean_name else raw_name
         vector_candidates = self._find_vector_candidates(query_text)
 
-        # Объединяем результаты RapidFuzz и Vector search
-        candidates_by_id = {}
-        for c in scored_candidates:
-            candidates_by_id[c['id']] = c
-
-        for vc in vector_candidates:
-            pid = vc['id']
-            if pid in candidates_by_id:
-                existing = candidates_by_id[pid]
-                fuzz_sc = existing['score']
-                vec_sc = vc['score']
-                # Синергия: если и вектор, и fuzzy находят товар, оценка усиливается
-                combined = max(fuzz_sc, vec_sc, round(0.5 * fuzz_sc + 0.5 * vec_sc + 0.05, 3))
-                existing['score'] = min(combined, 1.0)
-                existing['source'] = 'vector+fuzzy'
-            else:
-                candidates_by_id[pid] = vc
-
-        combined_candidates = list(candidates_by_id.values())
-        combined_candidates.sort(key=lambda x: x['score'], reverse=True)
+        # 4-й Уровень: Слияние через Reciprocal Rank Fusion (RRF)
+        combined_candidates = compute_rrf_hybrid_scores(
+            lexical_candidates=scored_candidates,
+            vector_candidates=vector_candidates,
+            query_attrs=query_attrs,
+            k=60
+        )
         candidates = combined_candidates[:5]
+
+        # 5-й Уровень: LLM Reranker для спорных кандидатов
+        top_cand = candidates[0] if candidates else None
+        second_cand = candidates[1] if len(candidates) > 1 else None
+
+        if top_cand and len(candidates) >= 1:
+            needs_rerank = False
+            # Если топовый кандидат в зоне сомнения (0.40 .. 0.84)
+            if 0.40 <= top_cand['score'] < 0.85:
+                needs_rerank = True
+            # Или если топ-2 кандидата идут вплотную
+            elif second_cand and abs(top_cand['score'] - second_cand['score']) < 0.08 and top_cand['score'] >= 0.45:
+                needs_rerank = True
+
+            if needs_rerank:
+                llm_res = self._rerank_with_llm(raw_name=raw_name, clean_name=clean_name, candidates=candidates)
+                if llm_res and isinstance(llm_res, dict):
+                    sel_idx = llm_res.get('selected_index')
+                    if isinstance(sel_idx, int) and 1 <= sel_idx <= len(candidates):
+                        chosen = candidates[sel_idx - 1]
+                        conf = float(llm_res.get('confidence') or 0.90)
+                        if conf >= 0.70:
+                            chosen['score'] = max(0.88, round(conf, 3))
+                            chosen['source'] = 'llm_rerank'
+                            chosen['match_reason'] = llm_res.get('reason', '')
+                            # Перемещаем выбранного на первое место
+                            candidates.remove(chosen)
+                            candidates.insert(0, chosen)
 
         best_candidate = candidates[0] if candidates else None
         best_score = best_candidate['score'] if best_candidate else 0.0
@@ -556,9 +860,9 @@ class InvoiceMatchingService:
         best_unit = resolve_measure_unit_name(best_candidate.get('unit') or 'кг') if best_candidate else 'кг'
 
         # Градация уверенности:
-        # Score >= 0.85 -> ЗЕЛЕНЫЙ (Точное / уверенное совпадение)
-        # 0.55 <= Score < 0.85 -> ЖЕЛТЫЙ (Вероятный вариант, предлагаем подтвердить или выбрать из кандидатов)
-        # Score < 0.55 -> КРАСНЫЙ (Не найдено, но кандидаты доступны для выбора в 1 клик)
+        # Score >= 0.85 -> ЗЕЛЕНЫЙ (Точное совпадение)
+        # 0.50 <= Score < 0.85 -> ЖЕЛТЫЙ (Вероятный вариант, предлагаем подтвердить)
+        # Score < 0.50 -> КРАСНЫЙ (Не найдено, но кандидаты доступны для выбора в 1 клик)
         if best_score >= 0.85 and best_candidate:
             return {
                 'match_status': InvoiceItem.MATCH_STATUS_GREEN,
@@ -574,7 +878,7 @@ class InvoiceMatchingService:
                 'candidates': candidates,
                 **calc
             }
-        elif best_score >= 0.55 and best_candidate:
+        elif best_score >= 0.50 and best_candidate:
             return {
                 'match_status': InvoiceItem.MATCH_STATUS_YELLOW,
                 'match_source': best_source,
