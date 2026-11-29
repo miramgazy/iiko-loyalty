@@ -781,5 +781,64 @@ class AdvancedInvoiceMatchingAndOCRTest(TestCase):
         self.assertIn("- Coca-Cola 0.5л", prompt)
         self.assertIn("clean_name", prompt)
 
+    def test_barcode_vs_short_article_false_positives(self):
+        from apps.invoices.services.matching_service import (
+            score_catalog_item, normalize_product_name, extract_food_attributes
+        )
+
+        raw_name = 'Минеральная вода "Боржоми" 0,33 газ. стекло/4860019001339'
+        clean_name = 'Боржоми 0.33л газ'
+        norm_raw = normalize_product_name(raw_name)
+        norm_clean = normalize_product_name(clean_name)
+        query_attrs = extract_food_attributes(f"{clean_name} {raw_name}")
+
+        # Товары с 3-значными артикулами, совпадающими с подстроками штрихкода 4860019001339:
+        # 860 в 4[860]019001339, 339 в 4860019001[339], 133 в 486001900[133]9
+        belizna = {"id": "p-1", "name": "Белизна", "code": "860", "unit": "шт"}
+        barbaris = {"id": "p-2", "name": "спец. барбарис", "code": "339", "unit": "кг"}
+        maslo = {"id": "p-3", "name": "масло сливочное", "code": "133", "unit": "кг"}
+
+        score_belizna = score_catalog_item(clean_name, raw_name, norm_clean, norm_raw, query_attrs, belizna)
+        score_barbaris = score_catalog_item(clean_name, raw_name, norm_clean, norm_raw, query_attrs, barbaris)
+        score_maslo = score_catalog_item(clean_name, raw_name, norm_clean, norm_raw, query_attrs, maslo)
+
+        # Ни один из них НЕ должен получить 98% из-за подстроки в штрихкоде!
+        self.assertLess(score_belizna, 0.40)
+        self.assertLess(score_barbaris, 0.40)
+        self.assertLess(score_maslo, 0.40)
+
+        # Настоящий товар Боржоми с полным штрихкодом получает 100%
+        borjomi_barcode = {"id": "p-4", "name": "Вода Боржоми 0.33", "code": "4860019001339", "unit": "шт"}
+        score_barcode = score_catalog_item(clean_name, raw_name, norm_clean, norm_raw, query_attrs, borjomi_barcode)
+        self.assertEqual(score_barcode, 1.0)
+
+        # Настоящий товар Боржоми по смысловому совпадению ядра должен получить 98%
+        borjomi_catalog = {"id": "p-5", "name": "Вода минеральная Боржоми 0.33л", "code": "1001", "unit": "шт"}
+        score_borjomi = score_catalog_item(clean_name, raw_name, norm_clean, norm_raw, query_attrs, borjomi_catalog)
+        self.assertGreaterEqual(score_borjomi, 0.95)
+
+    def test_filter_and_rank_catalog_search(self):
+        from apps.invoices.services.matching_service import filter_and_rank_catalog
+
+        catalog = [
+            {"id": "1", "name": "Вода минеральная Боржоми 0.33л", "code": "101"},
+            {"id": "2", "name": "Вода Боржоми 0.5л газ", "code": "102"},
+            {"id": "3", "name": "Белизна", "code": "860"},
+            {"id": "4", "name": "спец. барбарис", "code": "339"},
+            {"id": "5", "name": "масло сливочное", "code": "133"}
+        ]
+
+        # Поиск по точному очищенному названию со словами "газ" и "0.33л"
+        results = filter_and_rank_catalog(catalog, "Боржоми 0.33л газ")
+        names = [r["name"] for r in results]
+
+        # Боржоми 0.33л должен быть первым
+        self.assertIn("Вода минеральная Боржоми 0.33л", names)
+        self.assertEqual(names[0], "Вода минеральная Боржоми 0.33л")
+        # Посторонние товары не должны попадать в результаты
+        self.assertNotIn("Белизна", names)
+        self.assertNotIn("спец. барбарис", names)
+        self.assertNotIn("масло сливочное", names)
+
 
 

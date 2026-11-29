@@ -208,12 +208,33 @@ def score_catalog_item(
     if norm_prod and (norm_prod == norm_clean or norm_prod == norm_raw):
         return round(min(1.0, 1.0 * attr_mult), 3)
 
-    # 1.1 Точное совпадение за вычетом родовых категорий ("вода", "напиток", "сыр", "масло", "соус", "чай", "кофе")
-    # Например: 'боржоми 0 33' и 'вода боржоми 0 33' -> совпадение 98%
-    generic_words = {'вода', 'напиток', 'сыр', 'масло', 'чай', 'кофе', 'соус', 'лимонад', 'сок'}
+    # 1.1 Прямое совпадение по штрихкоду (EAN-8/12/13/14)
+    prod_code = str(prod.get('code') or '').strip()
+    barcodes_in_raw = set(re.findall(r'\b\d{8,14}\b', raw_name))
+    prod_barcodes = set(prod.get('barcodes') or [])
+    if (prod_code and prod_code in barcodes_in_raw) or (prod_barcodes & barcodes_in_raw):
+        return round(min(1.0, 1.0 * attr_mult), 3)
+
+    # 1.2 Точное совпадение за вычетом родовых категорий и упаковок
+    # Например: 'боржоми 0 33' и 'вода боржоми 0 33' или 'минеральная вода боржоми 0.33 газ стекло' -> совпадение 98%
+    generic_words = {
+        'вода', 'минеральная', 'питьевая', 'напиток', 'лимонад', 'сок', 'морс', 'сироп',
+        'сыр', 'масло', 'молоко', 'сливки', 'творог', 'сметана',
+        'чай', 'кофе', 'соус', 'паста', 'крупа', 'мука', 'сахар', 'соль',
+        'газ', 'газированная', 'негаз', 'негазированная', 'сгазом', 'безгаза',
+        'стекло', 'жб', 'бут', 'бутылка', 'пак', 'пакет', 'уп', 'упаковка', 'шт', 'банка'
+    }
     set_prod = set(norm_prod.split())
     set_clean = set(norm_clean.split()) if norm_clean else set()
     set_raw = set(norm_raw.split()) if norm_raw else set()
+
+    core_prod = set_prod - generic_words
+    core_clean = set_clean - generic_words
+    core_raw = set_raw - generic_words
+
+    # Если после вычета родовых слов содержательная часть идентична
+    if core_prod and ((core_clean and core_prod == core_clean) or (core_raw and core_prod == core_raw)):
+        return round(min(1.0, 0.98 * attr_mult), 3)
 
     if set_prod and (set_clean or set_raw):
         diff_clean = set_prod ^ set_clean
@@ -222,10 +243,21 @@ def score_catalog_item(
            (diff_raw and diff_raw.issubset(generic_words) and (set_prod & set_raw)):
             return round(min(1.0, 0.98 * attr_mult), 3)
 
-    # 2. Проверка совпадения артикула iiko в тексте накладной
-    prod_code = str(prod.get('code') or '').strip()
-    if prod_code and len(prod_code) >= 3 and prod_code in raw_name:
-        return round(min(1.0, 0.98 * attr_mult), 3)
+    # 2. Проверка артикула iiko в тексте накладной
+    # Исключаем штрихкоды из текста перед поиском коротких артикулов, чтобы цифры штрихкода
+    # (например 860, 339, 133 внутри 4860019001339) не триггерили ложные совпадения чужих товаров!
+    raw_without_barcodes = re.sub(r'\b\d{7,14}\b', ' ', raw_name)
+    if prod_code and len(prod_code) >= 3:
+        code_pattern = r'(?<![A-Za-z0-9а-яА-ЯёЁ])' + re.escape(prod_code) + r'(?![A-Za-z0-9а-яА-ЯёЁ])'
+        if re.search(code_pattern, raw_without_barcodes):
+            # Проверяем контекст:
+            # Для коротких чисто цифровых артикулов требуем либо префикса (арт/код/№),
+            # либо базового смыслового сходства названий, чтобы случайные цифры в строке не сопоставили чужой товар!
+            has_explicit_prefix = bool(re.search(r'(?:арт(?:икул)?\.?|код|art(?:icle)?\.?|№)\s*:?\s*' + re.escape(prod_code), raw_without_barcodes, re.IGNORECASE))
+            has_name_relevance = fuzz.token_set_ratio(norm_prod, norm_clean) >= 35 or fuzz.token_set_ratio(norm_prod, norm_raw) >= 35
+
+            if not prod_code.isdigit() or len(prod_code) >= 6 or has_explicit_prefix or has_name_relevance:
+                return round(min(1.0, 0.98 * attr_mult), 3)
 
     # 3. Совпадение подстроки для составных названий (не менее 2 слов)
     tokens_prod = norm_prod.split()
@@ -346,6 +378,77 @@ def compute_rrf_hybrid_scores(
 
     results.sort(key=lambda x: x['score'], reverse=True)
     return results
+
+
+def filter_and_rank_catalog(
+    catalog: List[Dict[str, Any]],
+    query: str,
+    limit: int = 50
+) -> List[Dict[str, Any]]:
+    """
+    Интеллектуальный поиск и ранжирование товаров в каталоге iiko.
+    Поддерживает:
+    - Поиск по коду/артикулу и штрихкоду
+    - Точный поиск по подстроке
+    - Пословный / токенизированный поиск (например 'Боржоми 0.33л газ' находит 'Вода минеральная Боржоми 0.33л')
+    - Нечеткий поиск (fuzzy token_set_ratio) для опечаток
+    """
+    query = (query or '').strip().lower()
+    if not query:
+        return catalog[:limit]
+
+    # Разбиваем запрос на токены (слова и числа)
+    query_tokens = [t for t in re.split(r'[\s,._/\"\'\-]+', query) if t]
+    stopwords = {
+        'газ', 'негаз', 'ст', 'стекло', 'жб', 'бут', 'уп', 'пак',
+        'л', 'мл', 'кг', 'г', 'гр', 'шт', 'вода', 'мин'
+    }
+    significant_tokens = [t for t in query_tokens if t not in stopwords and len(t) > 1] or query_tokens
+
+    scored = []
+    for p in catalog:
+        name = p.get('name', '')
+        name_lower = name.lower()
+        code = str(p.get('code') or '').strip().lower()
+        barcodes = [str(b).strip().lower() for b in p.get('barcodes') or []]
+
+        # 1. Поиск по коду / артикулу или штрихкоду
+        if query == code or query in barcodes:
+            scored.append((3000, p))
+            continue
+        if len(query) >= 3 and query in code:
+            scored.append((2500, p))
+            continue
+
+        # 2. Прямое вхождение всей фразы целиком
+        if query in name_lower:
+            scored.append((2000 - len(name), p))
+            continue
+
+        # 3. Совпадение ключевых токенов запроса
+        name_tokens = set(re.split(r'[\s,._/\"\'\-]+', name_lower))
+        matched_sig = 0
+        for t in significant_tokens:
+            if t in name_tokens:
+                matched_sig += 1
+            elif len(t) >= 3 and any(nt.startswith(t) or t.startswith(nt) for nt in name_tokens if len(nt) >= 3):
+                matched_sig += 1
+
+        if matched_sig == 0:
+            # Если ключевые токены не совпали, проверяем общий fuzzy token_set_ratio только для длинных запросов
+            if len(query) >= 4:
+                tsr = fuzz.token_set_ratio(query, name_lower)
+                if tsr >= 65:
+                    scored.append((tsr, p))
+            continue
+
+        token_ratio = matched_sig / len(significant_tokens)
+        tsr = fuzz.token_set_ratio(query, name_lower)
+        score = (token_ratio * 300) + tsr
+        scored.append((score, p))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in scored][:limit]
 
 
 class InvoiceMatchingService:
@@ -470,10 +573,16 @@ class InvoiceMatchingService:
                             unit_raw = item.get("mainUnit") or item.get("unit") or "кг"
                             unit_name = resolve_measure_unit_name(unit_raw, measure_units)
 
+                            raw_barcodes = item.get("barcodes") or []
+                            if isinstance(raw_barcodes, str):
+                                raw_barcodes = [raw_barcodes]
+                            barcodes = [str(b).strip() for b in raw_barcodes if b]
+
                             products.append({
                                 "id": str(item.get("id")),
                                 "name": item.get("name", ""),
                                 "code": item.get("code") or item.get("article") or "",
+                                "barcodes": barcodes,
                                 "unit": unit_name,
                                 "containers": item.get("containers", []),
                                 "type": ptype
@@ -522,10 +631,13 @@ class InvoiceMatchingService:
                                         cnt = 1.0
                                     containers.append({'id': cid, 'name': cname, 'count': cnt})
 
+                            xml_barcodes = [b.text.strip() for b in prod_elem.findall('.//barcode') if b.text and b.text.strip()]
+
                             products.append({
                                 "id": pid,
                                 "name": name,
                                 "code": code,
+                                "barcodes": xml_barcodes,
                                 "unit": main_unit,
                                 "containers": containers,
                                 "type": ptype
@@ -556,10 +668,18 @@ class InvoiceMatchingService:
                             ptype = (p.get("type") or "GOODS").upper()
                             if ptype in ("SERVICE", "MODIFIER", "RATE", "DISH"):
                                 continue
+                            barcodes = []
+                            if p.get("barcode"):
+                                barcodes.append(str(p["barcode"]).strip())
+                            for b in p.get("barcodes") or []:
+                                if b and str(b).strip() not in barcodes:
+                                    barcodes.append(str(b).strip())
+
                             products.append({
                                 "id": str(p.get("id")),
                                 "name": p.get("name", ""),
                                 "code": p.get("code") or "",
+                                "barcodes": barcodes,
                                 "unit": resolve_measure_unit_name(p.get("unit") or "кг"),
                                 "containers": [],
                                 "type": ptype

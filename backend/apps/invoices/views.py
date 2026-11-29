@@ -21,7 +21,10 @@ from apps.invoices.serializers import (
 from apps.invoices.tasks import process_invoice_ocr_task
 from apps.invoices.services.calculation_service import PackagingCalculationService
 from apps.invoices.services.supplier_service import IikoSupplierService
-from apps.invoices.services.matching_service import InvoiceMatchingService, normalize_product_name, resolve_measure_unit_name
+from apps.invoices.services.matching_service import (
+    InvoiceMatchingService, normalize_product_name, resolve_measure_unit_name,
+    filter_and_rank_catalog
+)
 from apps.invoices.services.iiko_invoice_service import IikoIncomingInvoiceService
 from apps.invoices.services.vision_service import GeminiVisionAdapter, OpenAIVisionAdapter, AnthropicVisionAdapter
 from apps.invoices.services.embedding_service import EmbeddingService
@@ -522,7 +525,7 @@ class IikoSuppliersView(APIView):
 
 
 class IikoProductsCatalogView(APIView):
-    """Каталог товаров iiko для поиска и автодополнения в UI."""
+    """Каталог товаров iiko для поиска и автодополнения в UI с интеллектуальным ранжированием."""
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
@@ -530,11 +533,10 @@ class IikoProductsCatalogView(APIView):
         service = InvoiceMatchingService(org)
         catalog = service.get_cached_products()
 
-        search = request.query_params.get('search', '').strip().lower()
-        if search:
-            catalog = [p for p in catalog if search in p['name'].lower() or search in (p.get('code') or '').lower()]
+        search = request.query_params.get('search', '').strip()
+        filtered = filter_and_rank_catalog(catalog, search, limit=50)
 
-        return Response(catalog[:50])
+        return Response(filtered)
 
 
 class SupplierProductAliasViewSet(viewsets.ModelViewSet):
