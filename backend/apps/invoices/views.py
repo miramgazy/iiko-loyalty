@@ -38,8 +38,13 @@ def get_current_organization(request) -> Organization:
         request.query_params.get('organization_id') or
         request.headers.get('X-Organization-Id')
     )
-    if org_id:
-        return get_object_or_404(Organization, id=org_id)
+    if org_id is not None:
+        org_id_str = str(org_id).strip()
+        if org_id_str and org_id_str.lower() not in ('null', 'undefined', 'none'):
+            try:
+                return get_object_or_404(Organization, id=int(org_id_str))
+            except (ValueError, TypeError):
+                pass
 
     if hasattr(request.user, 'memberships'):
         mem = request.user.memberships.first()
@@ -85,7 +90,12 @@ class InvoiceUploadView(APIView):
             )
 
         source = request.data.get('source', 'web_admin')
-        raw_store_id = request.data.get('iiko_store_id') or getattr(org, 'default_store_id', None)
+        raw_store_id = request.data.get('iiko_store_id')
+        if raw_store_id is not None and str(raw_store_id).strip().lower() in ('', 'null', 'undefined', 'none'):
+            raw_store_id = None
+        if not raw_store_id:
+            raw_store_id = getattr(org, 'default_store_id', None)
+
         store_id = None
         if raw_store_id:
             try:
@@ -94,7 +104,10 @@ class InvoiceUploadView(APIView):
             except (ValueError, TypeError):
                 store_id = None
 
-        store_name = request.data.get('iiko_store_name') or getattr(org, 'default_store_name', '')
+        raw_store_name = request.data.get('iiko_store_name')
+        if raw_store_name is not None and str(raw_store_name).strip().lower() in ('null', 'undefined', 'none'):
+            raw_store_name = ''
+        store_name = raw_store_name or getattr(org, 'default_store_name', '')
 
         # Проверка прав для TMA
         employee = None
@@ -135,16 +148,23 @@ class InvoiceUploadView(APIView):
                         }
                     )
 
-        files = request.FILES.getlist('files') or request.FILES.getlist('file')
+        files = (
+            request.FILES.getlist('files') or
+            request.FILES.getlist('file') or
+            request.FILES.getlist('files[]')
+        )
         if not files:
             return Response({"error": "Не передано ни одного файла накладной"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
+            from apps.accounts.models import User as AccountsUser
+            uploaded_by_user = request.user if isinstance(request.user, AccountsUser) else None
+
             # Создаем документ
             invoice = Invoice.objects.create(
                 organization=org,
                 source=source,
-                uploaded_by=request.user if hasattr(request.user, 'is_staff') and request.user.is_staff else None,
+                uploaded_by=uploaded_by_user,
                 uploaded_by_employee=employee,
                 iiko_store_id=store_id,
                 iiko_store_name=store_name or "",
@@ -152,7 +172,9 @@ class InvoiceUploadView(APIView):
             )
 
             for idx, f in enumerate(files, start=1):
-                is_pdf = f.name.lower().endswith('.pdf') or f.content_type == 'application/pdf'
+                fname = (getattr(f, 'name', '') or '').lower()
+                ctype = (getattr(f, 'content_type', '') or '').lower()
+                is_pdf = fname.endswith('.pdf') or ctype == 'application/pdf'
                 InvoiceImage.objects.create(
                     invoice=invoice,
                     image=f,
@@ -161,7 +183,13 @@ class InvoiceUploadView(APIView):
                 )
 
             # Запуск фоновой Celery таски
-            process_invoice_ocr_task.delay(invoice.id)
+            try:
+                process_invoice_ocr_task.delay(invoice.id)
+            except Exception as celery_err:
+                logger.exception("Failed to enqueue OCR task for invoice %s: %s", invoice.id, celery_err)
+                invoice.status = Invoice.STATUS_FAILED
+                invoice.error_message = f"Не удалось поставить задачу распознавания в очередь: {celery_err}"
+                invoice.save(update_fields=['status', 'error_message', 'updated_at'])
 
             serializer = InvoiceDetailSerializer(invoice, context={'request': request})
             return Response(serializer.data, status=status.HTTP_201_CREATED)

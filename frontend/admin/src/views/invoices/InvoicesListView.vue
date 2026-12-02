@@ -14,28 +14,10 @@
           class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-sm font-medium transition-colors flex items-center gap-2">
           <span>🧠</span> База знаний
         </RouterLink>
-        <button @click="showUploadModal = true"
-          class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-indigo-600/20 flex items-center gap-2">
+        <button @click="openUploadModal"
+          class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-indigo-600/20 flex items-center gap-2 cursor-pointer">
           <span>+</span> Загрузить накладную
         </button>
-      </div>
-    </div>
-
-    <!-- Drag & Drop Quick Dropzone Banner -->
-    <div
-      @dragover.prevent="isDragging = true"
-      @dragleave.prevent="isDragging = false"
-      @drop.prevent="handleFileDrop"
-      class="border-2 border-dashed rounded-2xl p-6 text-center transition-all cursor-pointer"
-      :class="isDragging ? 'border-indigo-500 bg-indigo-950/20 scale-[0.99]' : 'border-slate-800 bg-slate-900/60 hover:border-slate-700'"
-      @click="showUploadModal = true"
-    >
-      <div class="max-w-md mx-auto flex flex-col items-center">
-        <div class="w-12 h-12 rounded-2xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 text-2xl mb-3">
-          📥
-        </div>
-        <h3 class="text-white font-semibold text-sm">Перетащите сканы, фото или PDF накладных сюда</h3>
-        <p class="text-slate-400 text-xs mt-1">Поддерживаются форматы JPG, PNG, WEBP и многостраничные PDF. Распознавание печатных и рукописных накладных.</p>
       </div>
     </div>
 
@@ -350,9 +332,9 @@
             <!-- Store Selection -->
             <div>
               <label class="form-label">Склад оприходования (в iiko)</label>
-              <select v-model="uploadForm.iiko_store_id" class="form-input" required>
-                <option :value="null" disabled>-- Выберите склад оприходования --</option>
-                <option v-for="s in stores" :key="s.id" :value="s.id">{{ s.name }}</option>
+              <select v-model="uploadForm.iiko_store_id" class="form-input">
+                <option value="">-- Не выбран (по умолчанию) --</option>
+                <option v-for="s in stores" :key="s.id" :value="String(s.id)">{{ s.name }}</option>
               </select>
             </div>
 
@@ -363,35 +345,51 @@
                 type="file"
                 ref="fileInputRef"
                 multiple
-                accept="image/*,application/pdf"
+                accept="image/*,application/pdf,.pdf"
                 @change="onFileChange"
-                class="hidden"
+                class="sr-only"
               />
               <div
-                @click="$refs.fileInputRef.click()"
-                class="border-2 border-dashed border-slate-700 hover:border-indigo-500 rounded-2xl p-6 text-center cursor-pointer transition-colors bg-slate-950/40"
+                @click="openFilePicker"
+                @dragover.prevent="isModalDragging = true"
+                @dragleave.prevent="isModalDragging = false"
+                @drop.prevent="handleModalDrop"
+                class="border-2 border-dashed rounded-2xl p-6 text-center cursor-pointer transition-colors"
+                :class="isModalDragging
+                  ? 'border-indigo-500 bg-indigo-950/30'
+                  : 'border-slate-700 hover:border-indigo-500 bg-slate-950/40'"
               >
                 <div class="text-3xl mb-2">📸</div>
                 <p class="text-xs text-white font-semibold">Нажмите для выбора файлов или перетащите сюда</p>
-                <p class="text-[11px] text-slate-500 mt-1">Можно выбрать несколько фото одной накладной</p>
+                <p class="text-[11px] text-slate-500 mt-1">JPG, PNG, WEBP, PDF — можно выбрать несколько страниц одной накладной</p>
+              </div>
+
+              <!-- Processing indicator -->
+              <div v-if="processingFiles" class="mt-2.5 flex items-center gap-2 text-xs text-indigo-300">
+                <span class="w-3.5 h-3.5 border-2 border-indigo-400/30 border-t-indigo-400 rounded-full animate-spin"></span>
+                <span>Подготовка файлов...</span>
               </div>
 
               <!-- Selected files preview list -->
-              <div v-if="uploadFiles.length" class="mt-3 space-y-1.5 max-h-36 overflow-y-auto">
+              <div v-if="uploadFiles.length" class="mt-3 space-y-1.5 max-h-40 overflow-y-auto">
                 <div v-for="(f, i) in uploadFiles" :key="i" class="flex items-center justify-between p-2 rounded-lg bg-slate-800/60 text-xs">
-                  <span class="truncate max-w-[280px] text-slate-200">Стр. {{ i + 1 }}: {{ f.name }}</span>
-                  <button type="button" @click="removeFile(i)" class="text-rose-400 hover:text-rose-300 ml-2">✕</button>
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-[11px] text-indigo-300 font-mono flex-shrink-0">Стр. {{ i + 1 }}</span>
+                    <span class="truncate text-slate-200">{{ f.name }}</span>
+                    <span class="text-[10px] text-slate-500 font-mono flex-shrink-0">({{ formatFileSize(f.size) }})</span>
+                  </div>
+                  <button type="button" @click="removeFile(i)" class="text-rose-400 hover:text-rose-300 ml-2 cursor-pointer">✕</button>
                 </div>
               </div>
             </div>
 
             <div class="flex gap-3 pt-3">
               <button type="button" @click="closeUploadModal"
-                class="flex-1 border border-slate-700 text-slate-300 hover:bg-slate-800 py-2.5 rounded-xl text-sm font-medium transition-all">
+                class="flex-1 border border-slate-700 text-slate-300 hover:bg-slate-800 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer">
                 Отмена
               </button>
-              <button type="submit" :disabled="uploading || !uploadFiles.length"
-                class="flex-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white py-2.5 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2">
+              <button type="submit" :disabled="uploading || processingFiles || !uploadFiles.length"
+                class="flex-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white py-2.5 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer">
                 <span v-if="uploading" class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
                 <span>{{ uploading ? 'Отправляем...' : 'Начать распознавание' }}</span>
               </button>
@@ -459,9 +457,10 @@ const stores = ref([])
 const suppliers = ref([])
 const loading = ref(true)
 const loadingSuppliers = ref(false)
-const isDragging = ref(false)
+const isModalDragging = ref(false)
 const showUploadModal = ref(false)
 const uploading = ref(false)
+const processingFiles = ref(false)
 const uploadFiles = ref([])
 const fileInputRef = ref(null)
 
@@ -640,7 +639,7 @@ async function deleteInvoice() {
 }
 
 const uploadForm = ref({
-  iiko_store_id: null,
+  iiko_store_id: '',
   iiko_store_name: '',
 })
 
@@ -648,7 +647,7 @@ async function loadInvoices() {
   loading.value = true
   try {
     const params = {
-      organization_id: auth.currentOrgId,
+      organization_id: auth.currentOrgId || undefined,
       status: selectedStatus.value || undefined,
       number: invoiceNumberQuery.value.trim() || undefined,
       supplier_id: selectedSupplier.value?.id || undefined,
@@ -667,13 +666,15 @@ async function loadInvoices() {
 
 async function loadStores() {
   try {
-    const res = await api.get('/invoices/stores/', { params: { organization_id: auth.currentOrgId } })
+    const res = await api.get('/invoices/stores/', { params: { organization_id: auth.currentOrgId || undefined } })
     stores.value = res.data || []
     const org = auth.currentMembership?.organization
-    if (org?.default_store_id) {
-      uploadForm.value.iiko_store_id = org.default_store_id
+    if (org?.default_store_id && stores.value.some(s => String(s.id) === String(org.default_store_id))) {
+      uploadForm.value.iiko_store_id = String(org.default_store_id)
     } else if (stores.value.length) {
-      uploadForm.value.iiko_store_id = stores.value[0].id
+      uploadForm.value.iiko_store_id = String(stores.value[0].id)
+    } else {
+      uploadForm.value.iiko_store_id = ''
     }
   } catch (e) {
     console.warn('Could not load stores:', e)
@@ -684,7 +685,7 @@ async function loadSuppliers() {
   loadingSuppliers.value = true
   try {
     const res = await api.get('/invoices/suppliers/', {
-      params: { organization_id: auth.currentOrgId, include_raw: true }
+      params: { organization_id: auth.currentOrgId || undefined, include_raw: true }
     })
     suppliers.value = res.data || []
   } catch (e) {
@@ -694,17 +695,113 @@ async function loadSuppliers() {
   }
 }
 
-function onFileChange(e) {
-  const files = Array.from(e.target.files || [])
-  uploadFiles.value.push(...files)
+function openUploadModal() {
+  showUploadModal.value = true
 }
 
-function handleFileDrop(e) {
-  isDragging.value = false
-  const files = Array.from(e.dataTransfer.files || [])
+function openFilePicker() {
+  if (processingFiles.value || uploading.value) return
+  fileInputRef.value?.click()
+}
+
+function formatFileSize(bytes) {
+  if (!bytes) return '0 B'
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb.toFixed(0)} KB`
+  return `${(kb / 1024).toFixed(1)} MB`
+}
+
+function compressImageFile(file, maxDimension = 2560, quality = 0.88) {
+  const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+  if (isPdf || !file.type.startsWith('image/')) {
+    return Promise.resolve(file)
+  }
+  // Не пережимаем небольшие изображения (< 1.5 МБ), если не требуется
+  if (file.size < 1.5 * 1024 * 1024) {
+    return Promise.resolve(file)
+  }
+
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onerror = () => resolve(file)
+    reader.onload = (e) => {
+      const img = new Image()
+      img.onerror = () => resolve(file)
+      img.onload = () => {
+        let width = img.width
+        let height = img.height
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width)
+            width = maxDimension
+          } else {
+            width = Math.round((width * maxDimension) / height)
+            height = maxDimension
+          }
+        }
+        const canvas = document.createElement('canvas')
+        canvas.width = width
+        canvas.height = height
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return resolve(file)
+        ctx.fillStyle = '#FFFFFF'
+        ctx.fillRect(0, 0, width, height)
+        ctx.drawImage(img, 0, 0, width, height)
+        canvas.toBlob(
+          (blob) => {
+            if (!blob || blob.size >= file.size) return resolve(file)
+            const cleanName = file.name.replace(/\.[^/.]+$/, '') + '.jpg'
+            resolve(new File([blob], cleanName, { type: 'image/jpeg', lastModified: Date.now() }))
+          },
+          'image/jpeg',
+          quality
+        )
+      }
+      img.src = e.target.result
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+async function addFiles(rawFiles) {
+  const validFiles = rawFiles.filter(f => {
+    const name = (f.name || '').toLowerCase()
+    const isPdf = f.type === 'application/pdf' || name.endsWith('.pdf')
+    const isImage = (f.type || '').startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(name)
+    return isPdf || isImage
+  })
+
+  if (!validFiles.length) {
+    toast.error('Поддерживаются только изображения (JPG, PNG, WEBP) и PDF')
+    return
+  }
+
+  processingFiles.value = true
+  try {
+    for (const f of validFiles) {
+      const prepared = await compressImageFile(f)
+      uploadFiles.value.push(prepared)
+    }
+  } finally {
+    processingFiles.value = false
+  }
+}
+
+async function onFileChange(e) {
+  const files = Array.from(e.target.files || [])
   if (files.length) {
-    uploadFiles.value.push(...files)
-    showUploadModal.value = true
+    await addFiles(files)
+  }
+  if (e.target) {
+    e.target.value = ''
+  }
+}
+
+async function handleModalDrop(e) {
+  isModalDragging.value = false
+  const files = Array.from(e.dataTransfer?.files || [])
+  if (files.length) {
+    await addFiles(files)
   }
 }
 
@@ -714,6 +811,7 @@ function removeFile(index) {
 
 function closeUploadModal() {
   showUploadModal.value = false
+  isModalDragging.value = false
   uploadFiles.value = []
 }
 
@@ -726,28 +824,42 @@ async function submitUpload() {
   uploading.value = true
   try {
     const formData = new FormData()
-    formData.append('organization_id', auth.currentOrgId)
+    if (auth.currentOrgId) {
+      formData.append('organization_id', String(auth.currentOrgId))
+    }
     formData.append('source', 'web_admin')
-    
+
     if (uploadForm.value.iiko_store_id) {
-      formData.append('iiko_store_id', uploadForm.value.iiko_store_id)
+      formData.append('iiko_store_id', String(uploadForm.value.iiko_store_id))
       const st = stores.value.find(s => String(s.id) === String(uploadForm.value.iiko_store_id))
       if (st) formData.append('iiko_store_name', st.name)
     }
 
     uploadFiles.value.forEach((file) => {
-      formData.append('files', file)
+      formData.append('files', file, file.name)
     })
 
     const res = await api.post('/invoices/upload/', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
+      timeout: 60000,
     })
 
     toast.success('Накладная загружена и отправлена на AI-распознавание!')
     closeUploadModal()
     router.push(`/admin/invoices/${res.data.id}`)
   } catch (e) {
-    const err = e.response?.data?.error || 'Ошибка при загрузке файлов'
+    console.error('Invoice upload error:', e)
+    let err = e.response?.data?.error || e.response?.data?.detail
+    if (!err) {
+      if (e.response?.status === 413) {
+        err = 'Размер файлов превышает лимит сервера (413). Попробуйте загрузить меньше страниц.'
+      } else if (e.response?.status === 403) {
+        err = 'Нет прав для загрузки накладных или модуль отключен (403).'
+      } else if (e.code === 'ECONNABORTED' || (e.message && e.message.includes('timeout'))) {
+        err = 'Превышено время ожидания сервера. Проверьте подключение и попробуйте снова.'
+      } else {
+        err = 'Ошибка при загрузке файлов'
+      }
+    }
     toast.error(err)
   } finally {
     uploading.value = false

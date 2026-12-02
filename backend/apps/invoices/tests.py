@@ -349,6 +349,30 @@ class InvoiceApiTest(APITestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data["source"], "web_admin")
         self.assertEqual(len(response.data["images"]), 2)
+        self.assertEqual(response.data["author"]["type"], "user")
+        mock_ocr_task.assert_called_once()
+
+    @patch('apps.invoices.views.process_invoice_ocr_task.delay')
+    def test_upload_invoice_handles_null_strings(self, mock_ocr_task):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        self.client.force_authenticate(user=self.user)
+
+        file1 = SimpleUploadedFile("invoice.pdf", b"%PDF-1.4 fake", content_type="application/pdf")
+        response = self.client.post(
+            "/api/invoices/upload/",
+            {
+                "organization_id": "null",
+                "iiko_store_id": "null",
+                "iiko_store_name": "undefined",
+                "source": "web_admin",
+                "files": [file1]
+            },
+            format="multipart"
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(str(response.data["iiko_store_id"]), str(self.org.default_store_id))
+        self.assertEqual(response.data["iiko_store_name"], "Основной склад")
+        self.assertTrue(response.data["images"][0]["is_pdf"])
         mock_ocr_task.assert_called_once()
 
     def test_upload_invoice_disabled_module(self):

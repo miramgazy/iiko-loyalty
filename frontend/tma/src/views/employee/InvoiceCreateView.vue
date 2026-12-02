@@ -115,21 +115,23 @@
           </span>
         </div>
 
-        <!-- Hidden inputs -->
+        <!-- Hidden inputs (sr-only instead of display:none for Android WebView compatibility) -->
         <input 
+          id="tma-camera-input"
           ref="cameraInputRef" 
           type="file" 
           accept="image/*" 
-          multiple
-          class="hidden" 
+          capture="environment"
+          class="sr-only" 
           @change="handleFileInputChange" 
         />
         <input 
+          id="tma-gallery-input"
           ref="galleryInputRef" 
           type="file" 
-          accept="image/*,application/pdf" 
+          accept="image/*,application/pdf,.pdf" 
           multiple 
-          class="hidden" 
+          class="sr-only" 
           @change="handleFileInputChange" 
         />
 
@@ -323,11 +325,131 @@
         <img :src="previewModalUrl" alt="Full preview" class="max-w-full max-h-full object-contain rounded-lg" />
       </div>
     </div>
+
+    <!-- ANDROID IN-APP WEBRTC CAMERA MODAL -->
+    <div
+      v-if="cameraModalOpen"
+      class="fixed inset-0 bg-black z-50 flex flex-col select-none"
+    >
+      <!-- Top Controls -->
+      <div class="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 pt-4 pb-3 bg-gradient-to-b from-black/80 to-transparent">
+        <button
+          type="button"
+          @click="closeCameraModal"
+          class="w-10 h-10 rounded-full bg-black/50 border border-white/20 text-white flex items-center justify-center text-base font-bold active:scale-90 transition-transform"
+          title="Закрыть камеру"
+        >
+          ✕
+        </button>
+
+        <div class="flex items-center gap-2">
+          <span
+            v-if="filesList.length > 0"
+            class="px-3 py-1 rounded-full bg-[color:var(--gold)]/20 border border-[color:var(--gold)]/50 text-[color:var(--gold)] text-xs font-extrabold"
+          >
+            Снято: {{ filesList.length }} стр.
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button
+            v-if="torchSupported"
+            type="button"
+            @click="toggleTorch"
+            class="w-10 h-10 rounded-full border text-white flex items-center justify-center text-base active:scale-90 transition-transform"
+            :class="torchEnabled ? 'bg-amber-500/80 border-amber-300 text-black' : 'bg-black/50 border-white/20'"
+            title="Вспышка"
+          >
+            ⚡
+          </button>
+          <button
+            type="button"
+            @click="switchCameraFacing"
+            class="w-10 h-10 rounded-full bg-black/50 border border-white/20 text-white flex items-center justify-center text-base active:scale-90 transition-transform"
+            title="Переключить камеру"
+          >
+            🔄
+          </button>
+        </div>
+      </div>
+
+      <!-- Video Viewfinder -->
+      <div class="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
+        <video
+          ref="cameraVideoRef"
+          autoplay
+          playsinline
+          muted
+          class="w-full h-full object-cover"
+        ></video>
+
+        <!-- Document alignment guide corners -->
+        <div class="pointer-events-none absolute inset-x-6 inset-y-20">
+          <div class="absolute top-0 left-0 w-7 h-7 border-t-2 border-l-2 border-white/70 rounded-tl-lg"></div>
+          <div class="absolute top-0 right-0 w-7 h-7 border-t-2 border-r-2 border-white/70 rounded-tr-lg"></div>
+          <div class="absolute bottom-0 left-0 w-7 h-7 border-b-2 border-l-2 border-white/70 rounded-bl-lg"></div>
+          <div class="absolute bottom-0 right-0 w-7 h-7 border-b-2 border-r-2 border-white/70 rounded-br-lg"></div>
+        </div>
+
+        <!-- Shutter flash animation -->
+        <div
+          v-if="shutterFlash"
+          class="pointer-events-none absolute inset-0 bg-white/80 z-10 transition-opacity duration-150"
+        ></div>
+
+        <!-- Loading spinner while camera initializes -->
+        <div
+          v-if="cameraLoading"
+          class="absolute inset-0 bg-black/80 flex flex-col items-center justify-center gap-3 text-white z-10"
+        >
+          <span class="w-8 h-8 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
+          <span class="text-xs font-semibold text-white/80">Запуск камеры...</span>
+        </div>
+      </div>
+
+      <!-- Bottom Controls Bar -->
+      <div class="bg-black/90 px-5 pt-4 pb-7 flex items-center justify-between gap-4 border-t border-white/10">
+        <!-- Fallback to Gallery -->
+        <button
+          type="button"
+          @click="openGalleryFromCamera"
+          class="px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/15 text-white text-xs font-bold active:scale-95 transition-transform"
+        >
+          Галерея
+        </button>
+
+        <!-- Shutter Button -->
+        <button
+          type="button"
+          @click="captureCameraFrame"
+          :disabled="cameraLoading || cameraCapturing"
+          class="w-18 h-18 rounded-full border-4 border-white flex items-center justify-center active:scale-90 transition-transform disabled:opacity-50"
+          style="width: 70px; height: 70px;"
+          title="Сделать фото"
+        >
+          <span
+            class="rounded-full bg-white transition-all"
+            :class="cameraCapturing ? 'w-8 h-8 bg-amber-400' : 'w-14 h-14'"
+            style="display: block;"
+          ></span>
+        </button>
+
+        <!-- Done Button -->
+        <button
+          type="button"
+          @click="closeCameraModal"
+          class="px-4 py-2.5 rounded-xl text-xs font-extrabold active:scale-95 transition-transform"
+          :class="filesList.length > 0 ? 'bg-[color:var(--gold)] text-black' : 'bg-white/10 border border-white/15 text-white/70'"
+        >
+          {{ filesList.length > 0 ? `Готово (${filesList.length})` : 'Закрыть' }}
+        </button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import api from '@/services/api'
@@ -337,6 +459,24 @@ const auth = useAuthStore()
 
 const cameraInputRef = ref(null)
 const galleryInputRef = ref(null)
+const cameraVideoRef = ref(null)
+
+// In-app WebRTC camera state (Android Telegram WebView workaround)
+const cameraModalOpen = ref(false)
+const cameraLoading = ref(false)
+const cameraCapturing = ref(false)
+const shutterFlash = ref(false)
+const cameraFacingMode = ref('environment')
+const torchSupported = ref(false)
+const torchEnabled = ref(false)
+let cameraStream = null
+
+const isAndroidDevice = computed(() => {
+  const tgPlatform = (window.Telegram?.WebApp?.platform || '').toLowerCase()
+  if (tgPlatform === 'android') return true
+  if (tgPlatform === 'ios') return false
+  return /android/i.test(navigator.userAgent || '')
+})
 
 const filesList = ref([])
 const stores = ref([])
@@ -379,9 +519,209 @@ function triggerHaptic(type = 'impact', subtype = 'light') {
   }
 }
 
-function openCamera() {
+function stopCameraStream() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(track => {
+      try { track.stop() } catch (_) {}
+    })
+    cameraStream = null
+  }
+  if (cameraVideoRef.value) {
+    cameraVideoRef.value.srcObject = null
+  }
+  torchSupported.value = false
+  torchEnabled.value = false
+}
+
+async function startCameraStream(facingMode = 'environment') {
+  stopCameraStream()
+  cameraLoading.value = true
+  submitError.value = null
+
+  const constraintAttempts = [
+    {
+      video: {
+        facingMode: { ideal: facingMode },
+        width: { ideal: 2560 },
+        height: { ideal: 1440 },
+      },
+      audio: false,
+    },
+    {
+      video: { facingMode: { ideal: facingMode } },
+      audio: false,
+    },
+    {
+      video: true,
+      audio: false,
+    },
+  ]
+
+  let stream = null
+  let lastError = null
+
+  for (const constraints of constraintAttempts) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints)
+      break
+    } catch (err) {
+      lastError = err
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        break
+      }
+    }
+  }
+
+  if (!stream) {
+    cameraLoading.value = false
+    cameraModalOpen.value = false
+    console.warn('WebRTC camera unavailable, falling back to file input:', lastError)
+    if (lastError?.name === 'NotAllowedError' || lastError?.name === 'PermissionDeniedError') {
+      submitError.value = 'Нет доступа к камере. Разрешите доступ к камере для Telegram в настройках Android или воспользуйтесь кнопкой «Галерея / PDF».'
+    }
+    // Попытка резервного открытия системного выбора с capture="environment"
+    cameraInputRef.value?.click()
+    return
+  }
+
+  cameraStream = stream
+  await nextTick()
+
+  if (cameraVideoRef.value) {
+    cameraVideoRef.value.srcObject = stream
+    try {
+      await cameraVideoRef.value.play()
+    } catch (_) {}
+  }
+
+  // Проверяем поддержку вспышки (torch) на Android
+  try {
+    const track = stream.getVideoTracks()[0]
+    const caps = track?.getCapabilities ? track.getCapabilities() : {}
+    torchSupported.value = !!caps.torch
+    torchEnabled.value = false
+  } catch (_) {
+    torchSupported.value = false
+  }
+
+  cameraLoading.value = false
+}
+
+async function openCamera() {
   triggerHaptic('impact', 'light')
+  submitError.value = null
+
+  // На Android WebView в Telegram атрибут <input capture="environment"> часто игнорируется
+  // и открывает галерею вместо камеры — поэтому используем встроенную WebRTC-камеру.
+  // На iOS нативный input с capture="environment" открывает системную камеру напрямую.
+  if (isAndroidDevice.value && navigator.mediaDevices?.getUserMedia) {
+    cameraFacingMode.value = 'environment'
+    cameraModalOpen.value = true
+    await startCameraStream('environment')
+    return
+  }
+
   cameraInputRef.value?.click()
+}
+
+function closeCameraModal() {
+  stopCameraStream()
+  cameraModalOpen.value = false
+  triggerHaptic('impact', 'light')
+}
+
+async function toggleTorch() {
+  if (!cameraStream || !torchSupported.value) return
+  try {
+    const track = cameraStream.getVideoTracks()[0]
+    const nextState = !torchEnabled.value
+    await track.applyConstraints({ advanced: [{ torch: nextState }] })
+    torchEnabled.value = nextState
+    triggerHaptic('selection')
+  } catch (err) {
+    console.warn('Torch toggle failed:', err)
+  }
+}
+
+async function switchCameraFacing() {
+  triggerHaptic('selection')
+  const nextFacing = cameraFacingMode.value === 'environment' ? 'user' : 'environment'
+  cameraFacingMode.value = nextFacing
+  await startCameraStream(nextFacing)
+}
+
+function openGalleryFromCamera() {
+  closeCameraModal()
+  setTimeout(() => {
+    galleryInputRef.value?.click()
+  }, 50)
+}
+
+async function captureCameraFrame() {
+  if (!cameraStream || cameraCapturing.value) return
+  cameraCapturing.value = true
+  triggerHaptic('impact', 'medium')
+
+  try {
+    let rawFile = null
+    const track = cameraStream.getVideoTracks()[0]
+
+    // 1. Попытка сделать снимок в полном разрешении матрицы через ImageCapture API (Chromium/Android)
+    if (track && typeof window.ImageCapture === 'function') {
+      try {
+        const imageCapture = new window.ImageCapture(track)
+        const photoBlob = await imageCapture.takePhoto()
+        if (photoBlob && photoBlob.size > 0) {
+          rawFile = new File([photoBlob], `invoice_page_${filesList.value.length + 1}.jpg`, {
+            type: photoBlob.type || 'image/jpeg',
+            lastModified: Date.now(),
+          })
+        }
+      } catch (icErr) {
+        console.warn('ImageCapture.takePhoto fallback to canvas:', icErr)
+      }
+    }
+
+    // 2. Fallback: захват кадра высокого разрешения напрямую из <video> через <canvas>
+    if (!rawFile && cameraVideoRef.value) {
+      const video = cameraVideoRef.value
+      const width = video.videoWidth || 1920
+      const height = video.videoHeight || 1080
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const ctx = canvas.getContext('2d')
+      ctx.drawImage(video, 0, 0, width, height)
+
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92))
+      if (blob) {
+        rawFile = new File([blob], `invoice_page_${filesList.value.length + 1}.jpg`, {
+          type: 'image/jpeg',
+          lastModified: Date.now(),
+        })
+      }
+    }
+
+    if (rawFile) {
+      shutterFlash.value = true
+      setTimeout(() => { shutterFlash.value = false }, 150)
+
+      const fileToUse = await compressImageFile(rawFile)
+      const previewUrl = URL.createObjectURL(fileToUse)
+      filesList.value.push({
+        file: fileToUse,
+        originalSize: rawFile.size,
+        isPdf: false,
+        previewUrl,
+      })
+      triggerHaptic('notification', 'success')
+    }
+  } catch (err) {
+    console.error('Error capturing camera frame:', err)
+    triggerHaptic('notification', 'error')
+  } finally {
+    cameraCapturing.value = false
+  }
 }
 
 function openGallery() {
@@ -572,13 +912,10 @@ async function submitInvoice() {
 
     // Append each file
     filesList.value.forEach(item => {
-      formData.append('files', item.file)
+      formData.append('files', item.file, item.file.name)
     })
 
     const res = await api.post('/invoices/upload/', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
       timeout: 60000,
     })
 
@@ -619,5 +956,9 @@ function resetForm() {
 
 onMounted(() => {
   loadStores()
+})
+
+onBeforeUnmount(() => {
+  stopCameraStream()
 })
 </script>
