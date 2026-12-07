@@ -39,15 +39,29 @@
             <span v-else class="text-xs text-slate-500">Загрузка...</span>
           </div>
           <button
+            v-if="!isVectorizeBusy"
             @click="triggerVectorize"
-            :disabled="isVectorizeBusy"
-            class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+            class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
             title="Запустить векторизацию номенклатуры для умного семантического сопоставления"
           >
-            <span v-if="isVectorizeBusy" class="animate-spin text-xs">⏳</span>
-            <span v-else>⚡</span>
-            <span>{{ isVectorizeBusy ? 'Синхронизация...' : 'Векторизовать' }}</span>
+            <span>⚡</span>
+            <span>Векторизовать</span>
           </button>
+          <div v-else class="flex items-center gap-1.5">
+            <span class="px-2.5 py-1.5 bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 font-semibold rounded-lg text-xs flex items-center gap-1.5">
+              <span class="animate-spin text-xs">⏳</span>
+              <span>Синхронизация...</span>
+            </span>
+            <button
+              @click="stopVectorize"
+              :disabled="stoppingVectorize"
+              class="px-2.5 py-1.5 bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 disabled:opacity-50 text-rose-300 hover:text-rose-200 font-semibold rounded-lg text-xs flex items-center gap-1 transition-all cursor-pointer active:scale-95"
+              title="Принудительно остановить процесс векторизации"
+            >
+              <span>⏹</span>
+              <span>{{ stoppingVectorize ? 'Стоп...' : 'Остановить' }}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -148,6 +162,7 @@ let pollTicks = 0
 
 const vectorStatus = ref(null)
 const vectorizing = ref(false)
+const stoppingVectorize = ref(false)
 
 const isVectorizeBusy = computed(() => {
   return vectorizing.value || vectorStatus.value?.task_state === 'running'
@@ -175,6 +190,8 @@ function startPolling() {
       if (prevState === 'running') {
         toast.success(`Векторизация завершена: ${vectorStatus.value.vectorized_products} / ${vectorStatus.value.total_products} поз.`)
       }
+    } else if (newState === 'cancelled') {
+      stopPolling()
     } else if (newState === 'error') {
       stopPolling()
       if (prevState === 'running' && vectorStatus.value?.last_error) {
@@ -195,6 +212,8 @@ async function loadVectorStatus() {
     vectorStatus.value = res.data
     if (res.data?.task_state === 'running' && !pollInterval) {
       startPolling()
+    } else if (res.data?.task_state !== 'running' && pollInterval) {
+      stopPolling()
     }
   } catch (e) {
     console.warn('Could not load vector status:', e)
@@ -217,6 +236,26 @@ async function triggerVectorize() {
     toast.error(err)
   } finally {
     vectorizing.value = false
+  }
+}
+
+async function stopVectorize() {
+  stoppingVectorize.value = true
+  try {
+    const res = await api.delete('/invoices/vectorize-catalog/', {
+      params: { organization_id: auth.currentOrgId }
+    })
+    stopPolling()
+    if (vectorStatus.value) {
+      vectorStatus.value = { ...vectorStatus.value, task_state: 'cancelled', last_error: '' }
+    }
+    toast.info(res.data?.message || 'Векторизация остановлена')
+    await loadVectorStatus()
+  } catch (e) {
+    const err = e.response?.data?.error || 'Не удалось остановить векторизацию'
+    toast.error(err)
+  } finally {
+    stoppingVectorize.value = false
   }
 }
 

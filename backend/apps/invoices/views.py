@@ -669,7 +669,9 @@ class TestVisionConnectionView(APIView):
 
 class VectorizeCatalogView(APIView):
     """
-    POST: Запуск фоновой синхронизации и векторизации каталога товаров организации для pgvector.
+    POST: Запуск фоновой синхронизации и векторизации каталога товаров организации для pgvector
+          (или остановка при action="stop").
+    DELETE: Принудительная остановка / сброс зависшей задачи векторизации.
     GET: Получение статуса векторизации каталога (всего товаров, векторизовано, статус задачи и ошибки).
     """
     permission_classes = [permissions.IsAuthenticated]
@@ -694,7 +696,53 @@ class VectorizeCatalogView(APIView):
         except Exception:
             task_info = {}
 
+        task_state = task_info.get("state", "idle")
         last_error = task_info.get("error") or ""
+
+        # Защита от «зависшего» статуса running (если celery-worker перезапустился или не принимает задачи)
+        if task_state == "running":
+            from datetime import datetime
+            from django.utils import timezone
+            from apps.invoices.tasks import _set_vectorize_state
+
+            # 1. Проверка таймаута heartbeat (3 минуты без обновлений)
+            updated_at_raw = task_info.get("updated_at")
+            is_stale = False
+            if updated_at_raw:
+                try:
+                    updated_dt = datetime.fromisoformat(updated_at_raw)
+                    if timezone.is_naive(updated_dt):
+                        updated_dt = timezone.make_aware(updated_dt)
+                    if (timezone.now() - updated_dt).total_seconds() > 180:
+                        is_stale = True
+                except Exception:
+                    pass
+
+            if is_stale:
+                task_state = "error"
+                last_error = (
+                    "Задача синхронизации не отвечает более 3 минут (возможно, перезапущен или остановлен celery-worker). "
+                    "Вы можете запустить векторизацию повторно."
+                )
+                _set_vectorize_state(org.id, "error", error=last_error, task_id="")
+            else:
+                # 2. Быстрая проверка состояния в Celery (если есть task_id)
+                task_id = task_info.get("task_id")
+                if task_id:
+                    try:
+                        from celery.result import AsyncResult
+                        res = AsyncResult(task_id)
+                        c_state = res.state
+                        if c_state == "REVOKED":
+                            task_state = "cancelled"
+                            _set_vectorize_state(org.id, "cancelled", error="", task_id="")
+                        elif c_state == "FAILURE":
+                            task_state = "error"
+                            last_error = f"Ошибка воркера Celery: {str(res.result)[:300]}"
+                            _set_vectorize_state(org.id, "error", error=last_error, task_id="")
+                    except Exception:
+                        pass
+
         if not last_error and not emb_service.is_configured():
             last_error = emb_service.get_configuration_error() or ""
 
@@ -707,7 +755,7 @@ class VectorizeCatalogView(APIView):
             "provider": emb_service.provider,
             "model": org.vision_llm_model or "gemini-2.5-flash",
             "embedding_model": emb_service.model_name,
-            "task_state": task_info.get("state", "idle"),
+            "task_state": task_state,
             "last_error": last_error,
         })
 
@@ -716,6 +764,15 @@ class VectorizeCatalogView(APIView):
         if not org:
             return Response({"error": "Организация не найдена"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Поддержка остановки через POST {action: "stop"}
+        if request.data.get("action") in ("stop", "cancel"):
+            from apps.invoices.tasks import cancel_vectorize_organization
+            cancel_vectorize_organization(org.id)
+            return Response({
+                "status": "cancelled",
+                "message": "Векторизация остановлена"
+            }, status=status.HTTP_200_OK)
+
         emb_service = EmbeddingService(org)
         if not emb_service.is_configured():
             return Response(
@@ -723,11 +780,31 @@ class VectorizeCatalogView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        from apps.invoices.tasks import sync_and_vectorize_organization_task, _set_vectorize_state
+        from apps.invoices.tasks import (
+            sync_and_vectorize_organization_task,
+            _set_vectorize_state,
+            _clear_vectorize_cancel,
+        )
 
-        _set_vectorize_state(org.id, "running")
-        sync_and_vectorize_organization_task.delay(org.id)
+        _clear_vectorize_cancel(org.id)
+        async_res = sync_and_vectorize_organization_task.delay(org.id)
+        task_id = getattr(async_res, "id", "") or ""
+        _set_vectorize_state(org.id, "running", error="", task_id=task_id)
+
         return Response({
             "status": "started",
+            "task_id": task_id,
             "message": f"Синхронизация и векторизация номенклатуры для '{org.name}' запущена в фоновом режиме"
         }, status=status.HTTP_202_ACCEPTED)
+
+    def delete(self, request):
+        org = get_current_organization(request)
+        if not org:
+            return Response({"error": "Организация не найдена"}, status=status.HTTP_400_BAD_REQUEST)
+
+        from apps.invoices.tasks import cancel_vectorize_organization
+        cancel_vectorize_organization(org.id)
+        return Response({
+            "status": "cancelled",
+            "message": "Процесс векторизации остановлен"
+        }, status=status.HTTP_200_OK)

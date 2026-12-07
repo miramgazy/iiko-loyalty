@@ -749,6 +749,65 @@ class AdvancedInvoiceMatchingAndOCRTest(TestCase):
         self.assertEqual(resp.data["vectorized_products"], 1)
         self.assertFalse(resp.data["is_vectorized"])
 
+    def test_vectorize_catalog_stop_and_stale_recovery(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from django.core.cache import cache
+
+        # Mock cache with a simple dict so test doesn't require Redis
+        fake_store = {}
+
+        def fake_get(k, default=None):
+            return fake_store.get(k, default)
+
+        def fake_set(k, v, timeout=None):
+            fake_store[k] = v
+
+        def fake_delete(k):
+            fake_store.pop(k, None)
+
+        with patch.object(cache, 'get', side_effect=fake_get), \
+             patch.object(cache, 'set', side_effect=fake_set), \
+             patch.object(cache, 'delete', side_effect=fake_delete):
+
+            # 1. Имитируем зависший running-статус (> 3 минут назад)
+            stale_ts = (timezone.now() - timedelta(minutes=5)).isoformat()
+            fake_store[f"vectorize_catalog_state_{self.org.id}"] = {
+                "state": "running",
+                "error": "",
+                "task_id": "stale-task-1",
+                "updated_at": stale_ts,
+            }
+            resp = self.client.get(
+                "/api/invoices/vectorize-catalog/",
+                {"organization_id": self.org.id}
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.data["task_state"], "error")
+            self.assertIn("3 минут", resp.data["last_error"])
+
+            # 2. Имитируем активный процесс и останавливаем через DELETE
+            fake_store[f"vectorize_catalog_state_{self.org.id}"] = {
+                "state": "running",
+                "error": "",
+                "task_id": "active-task-2",
+                "updated_at": timezone.now().isoformat(),
+            }
+            with patch('celery.current_app.control.revoke') as mock_revoke:
+                del_resp = self.client.delete(
+                    f"/api/invoices/vectorize-catalog/?organization_id={self.org.id}"
+                )
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertEqual(del_resp.data["status"], "cancelled")
+            mock_revoke.assert_called_once_with("active-task-2", terminate=True)
+
+            # После остановки GET возвращает cancelled (кнопка разблокирована)
+            after_resp = self.client.get(
+                "/api/invoices/vectorize-catalog/",
+                {"organization_id": self.org.id}
+            )
+            self.assertEqual(after_resp.data["task_state"], "cancelled")
+
     @patch.object(InvoiceMatchingService, 'get_cached_products')
     def test_borjomi_brand_preservation_and_matching(self, mock_get_products):
         """

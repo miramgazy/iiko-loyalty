@@ -155,21 +155,72 @@ def sync_and_vectorize_all_organizations_task():
             logger.error(f"Error queueing vectorization for org {org.id}: {e}")
 
 
-def _set_vectorize_state(org_id: int, state: str, error: str = "", processed: int = 0, total: int = 0):
+def _set_vectorize_state(
+    org_id: int,
+    state: str,
+    error: str = "",
+    processed: int = 0,
+    total: int = 0,
+    task_id: str = None,
+):
     try:
+        key = f"vectorize_catalog_state_{org_id}"
+        if task_id is None:
+            prev = cache.get(key) or {}
+            task_id = prev.get("task_id") or ""
+        ttl = 600 if state == "running" else 3600
         cache.set(
-            f"vectorize_catalog_state_{org_id}",
+            key,
             {
                 "state": state,
                 "error": error,
                 "processed": processed,
                 "total": total,
+                "task_id": task_id,
                 "updated_at": timezone.now().isoformat(),
             },
-            timeout=3600,
+            timeout=ttl,
         )
     except Exception:
         pass
+
+
+def _is_vectorize_cancelled(org_id: int) -> bool:
+    try:
+        return bool(cache.get(f"vectorize_catalog_cancel_{org_id}"))
+    except Exception:
+        return False
+
+
+def _clear_vectorize_cancel(org_id: int):
+    try:
+        cache.delete(f"vectorize_catalog_cancel_{org_id}")
+    except Exception:
+        pass
+
+
+def cancel_vectorize_organization(org_id: int) -> dict:
+    """
+    Останавливает процесс векторизации каталога для организации:
+    ставит флаг отмены, отзывает Celery-задачу (revoke) и сбрасывает статус в кэше.
+    """
+    task_id = ""
+    try:
+        prev = cache.get(f"vectorize_catalog_state_{org_id}") or {}
+        task_id = prev.get("task_id") or ""
+        cache.set(f"vectorize_catalog_cancel_{org_id}", True, timeout=600)
+    except Exception:
+        pass
+
+    if task_id:
+        try:
+            from celery import current_app
+            current_app.control.revoke(task_id, terminate=True)
+        except Exception as e:
+            logger.warning(f"Failed to revoke celery task {task_id} for org {org_id}: {e}")
+
+    _set_vectorize_state(org_id, "cancelled", error="", processed=0, total=0, task_id="")
+    return {"status": "cancelled", "task_id": task_id}
 
 
 @shared_task(name='apps.invoices.tasks.sync_and_vectorize_organization_task', bind=True, max_retries=2)
@@ -184,16 +235,30 @@ def sync_and_vectorize_organization_task(self, org_id: int):
         logger.error(f"Organization {org_id} not found for vectorization")
         return
 
+    task_id = getattr(self.request, "id", "") or ""
+    if _is_vectorize_cancelled(org_id):
+        logger.info(f"Vectorization for org {org_id} was cancelled before start")
+        _clear_vectorize_cancel(org_id)
+        _set_vectorize_state(org_id, "cancelled", task_id="")
+        return
+
     logger.info(f"Starting product sync and vectorization for organization {org.name} ({org_id})")
-    _set_vectorize_state(org_id, "running")
+    _set_vectorize_state(org_id, "running", task_id=task_id)
 
     try:
         matching_service = InvoiceMatchingService(org)
         raw_products = matching_service._fetch_products_from_iiko()
+
+        if _is_vectorize_cancelled(org_id):
+            logger.info(f"Vectorization for org {org_id} cancelled after fetching catalog")
+            _clear_vectorize_cancel(org_id)
+            _set_vectorize_state(org_id, "cancelled", task_id="")
+            return
+
         if not raw_products:
             msg = "Не удалось получить список товаров из iiko (каталог пуст или нет связи с сервером iiko)."
             logger.warning(f"No products fetched from iiko for org {org_id}")
-            _set_vectorize_state(org_id, "error", error=msg)
+            _set_vectorize_state(org_id, "error", error=msg, task_id=task_id)
             return
 
         # Дедупликация по iiko_product_id, чтобы исключить IntegrityError при bulk_create
@@ -295,9 +360,19 @@ def sync_and_vectorize_organization_task(self, org_id: int):
         total_needed = len(need_vectorization)
         total_embedded = 0
         last_error = ""
-        _set_vectorize_state(org_id, "running", processed=0, total=total_needed)
+        _set_vectorize_state(org_id, "running", processed=0, total=total_needed, task_id=task_id)
 
         for i in range(0, total_needed, batch_size):
+            if _is_vectorize_cancelled(org_id):
+                logger.info(
+                    f"Vectorization for org {org_id} cancelled by user after {total_embedded}/{total_needed} items"
+                )
+                _clear_vectorize_cancel(org_id)
+                _set_vectorize_state(
+                    org_id, "cancelled", error="", processed=total_embedded, total=total_needed, task_id=""
+                )
+                return
+
             chunk = need_vectorization[i : i + batch_size]
             texts = [item.name for item in chunk]
             vectors = emb_service.get_embeddings_batch(texts, batch_size=batch_size)
@@ -313,21 +388,24 @@ def sync_and_vectorize_organization_task(self, org_id: int):
             if updated_chunk:
                 IikoProductEmbedding.objects.bulk_update(updated_chunk, ['embedding', 'updated_at'])
                 total_embedded += len(updated_chunk)
-                _set_vectorize_state(org_id, "running", processed=total_embedded, total=total_needed)
+                _set_vectorize_state(org_id, "running", processed=total_embedded, total=total_needed, task_id=task_id)
             elif emb_service.last_error:
                 last_error = emb_service.last_error
                 # При фатальных ошибках конфигурации/авторизации/модели (400/401/403/404) прерываем цикл сразу
                 if emb_service.last_http_status in (400, 401, 403, 404):
                     logger.error(f"Aborting vectorization for org {org_id} due to fatal API error: {last_error}")
                     _set_vectorize_state(
-                        org_id, "error", error=last_error, processed=total_embedded, total=total_needed
+                        org_id, "error", error=last_error, processed=total_embedded, total=total_needed, task_id=task_id
                     )
                     return
 
+        _clear_vectorize_cancel(org_id)
         if total_embedded == 0 and last_error:
-            _set_vectorize_state(org_id, "error", error=last_error, processed=0, total=total_needed)
+            _set_vectorize_state(org_id, "error", error=last_error, processed=0, total=total_needed, task_id=task_id)
         else:
-            _set_vectorize_state(org_id, "completed", error=last_error, processed=total_embedded, total=total_needed)
+            _set_vectorize_state(
+                org_id, "completed", error=last_error, processed=total_embedded, total=total_needed, task_id=task_id
+            )
 
         logger.info(
             f"Successfully generated embeddings for {total_embedded}/{total_needed} "
