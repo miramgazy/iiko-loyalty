@@ -1,61 +1,97 @@
 <template>
-  <div class="p-8 space-y-6">
+  <div class="p-8 space-y-5">
     <!-- Header -->
-    <div class="flex items-center justify-between">
-      <div class="flex items-center gap-3">
-        <button @click="$router.push('/admin/invoices')"
-          class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center transition-colors">
-          ‹
-        </button>
-        <div>
-          <h1 class="text-2xl font-bold text-white flex items-center gap-2">
-            <span>🧠</span> База знаний сопоставления товаров
-          </h1>
-          <p class="text-slate-400 text-sm mt-1">
-            Непрерывное самообучение: подтвержденные связки «Поставщик + Название из накладной ➔ Товар iiko»
-          </p>
-        </div>
+    <div class="flex items-center gap-3">
+      <button
+        @click="$router.push('/admin/invoices')"
+        class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center transition-colors flex-shrink-0 cursor-pointer"
+      >
+        ‹
+      </button>
+      <div class="min-w-0">
+        <h1 class="text-2xl font-bold text-white flex items-center gap-2">
+          <span>🧠</span> База знаний сопоставления товаров
+        </h1>
+        <p class="text-slate-400 text-sm mt-1">
+          Непрерывное самообучение: подтвержденные связки «Поставщик + Название из накладной ➔ Товар iiko»
+        </p>
       </div>
+    </div>
 
-      <div class="flex items-center gap-3">
-        <div class="relative w-64">
-          <input
-            v-model="searchQuery"
-            @input="debounceSearch"
-            type="text"
-            placeholder="Поиск по поставщику или товару..."
-            class="w-full bg-slate-900 border border-slate-800 rounded-xl px-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-          />
-          <span class="absolute right-3 top-2.5 text-slate-500 text-xs">🔍</span>
+    <!-- Dedicated Vectorization Control Block -->
+    <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-3.5">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <!-- Info & Progress -->
+        <div class="flex items-start gap-3.5 min-w-0 flex-1">
+          <div class="w-10 h-10 rounded-xl bg-indigo-600/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center text-lg flex-shrink-0">
+            ⚡
+          </div>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-sm font-bold text-white">Векторный поиск номенклатуры (pgvector)</h2>
+              <span
+                v-if="vectorStatus"
+                class="text-[11px] font-mono px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700/70"
+              >
+                {{ vectorStatus.provider }} / {{ vectorStatus.embedding_model }}
+              </span>
+            </div>
+            <p class="text-xs text-slate-400 mt-0.5">
+              Семантическая индексация каталога iiko для точного подбора похожих наименований и синонимов.
+            </p>
+
+            <!-- Progress bar -->
+            <div v-if="vectorStatus && vectorStatus.total_products > 0" class="mt-2.5 max-w-md">
+              <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  class="h-full rounded-full transition-all duration-500"
+                  :class="vectorStatus.is_vectorized ? 'bg-emerald-500' : 'bg-indigo-500'"
+                  :style="{ width: `${vectorProgressPercent}%` }"
+                ></div>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <!-- Vectorization status badge and trigger button -->
-        <div class="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5">
-          <div class="flex flex-col text-right">
-            <span class="text-[10px] text-slate-400">Векторный поиск (pgvector):</span>
-            <span v-if="vectorStatus" class="text-xs font-mono font-bold" :class="vectorStatus.vectorized_products > 0 ? 'text-emerald-400' : 'text-amber-400'">
+        <!-- Stats & Action Buttons -->
+        <div class="flex flex-wrap items-center gap-3 flex-shrink-0">
+          <div class="px-3.5 py-2 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center gap-2.5">
+            <span class="text-[11px] text-slate-400">Векторизовано:</span>
+            <span
+              v-if="vectorStatus"
+              class="text-xs font-mono font-bold whitespace-nowrap"
+              :class="vectorStatus.vectorized_products > 0 ? 'text-emerald-400' : 'text-amber-400'"
+            >
               {{ vectorStatus.vectorized_products }} / {{ vectorStatus.total_products }} поз.
             </span>
             <span v-else class="text-xs text-slate-500">Загрузка...</span>
+            <span
+              v-if="vectorStatus && vectorStatus.total_products > 0"
+              class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300"
+            >
+              {{ vectorProgressPercent }}%
+            </span>
           </div>
+
           <button
             v-if="!isVectorizeBusy"
             @click="triggerVectorize"
-            class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs flex items-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer active:scale-95 whitespace-nowrap"
             title="Запустить векторизацию номенклатуры для умного семантического сопоставления"
           >
             <span>⚡</span>
             <span>Векторизовать</span>
           </button>
-          <div v-else class="flex items-center gap-1.5">
-            <span class="px-2.5 py-1.5 bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 font-semibold rounded-lg text-xs flex items-center gap-1.5">
+
+          <div v-else class="flex items-center gap-2">
+            <span class="px-3.5 py-2 bg-indigo-600/25 border border-indigo-500/40 text-indigo-200 font-semibold rounded-xl text-xs flex items-center gap-2 whitespace-nowrap">
               <span class="animate-spin text-xs">⏳</span>
               <span>Синхронизация...</span>
             </span>
             <button
               @click="stopVectorize"
               :disabled="stoppingVectorize"
-              class="px-2.5 py-1.5 bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 disabled:opacity-50 text-rose-300 hover:text-rose-200 font-semibold rounded-lg text-xs flex items-center gap-1 transition-all cursor-pointer active:scale-95"
+              class="px-3.5 py-2 bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 disabled:opacity-50 text-rose-300 hover:text-rose-200 font-semibold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 whitespace-nowrap"
               title="Принудительно остановить процесс векторизации"
             >
               <span>⏹</span>
@@ -64,17 +100,43 @@
           </div>
         </div>
       </div>
+
+      <!-- Vectorization Error Banner -->
+      <div
+        v-if="vectorStatus?.last_error"
+        class="p-3.5 rounded-xl bg-rose-950/50 border border-rose-800/70 text-rose-200 text-xs flex items-start gap-2.5"
+      >
+        <span class="text-sm leading-none mt-0.5">⚠️</span>
+        <div class="space-y-0.5 min-w-0">
+          <p class="font-semibold text-rose-300">Ошибка векторизации каталога:</p>
+          <p class="text-rose-200/90 font-mono text-[11px] break-all">{{ vectorStatus.last_error }}</p>
+        </div>
+      </div>
     </div>
 
-    <!-- Vectorization Error Banner -->
-    <div
-      v-if="vectorStatus?.last_error"
-      class="p-3.5 rounded-xl bg-rose-950/50 border border-rose-800/70 text-rose-200 text-xs flex items-start gap-2.5"
-    >
-      <span class="text-sm leading-none mt-0.5">⚠️</span>
-      <div class="space-y-0.5">
-        <p class="font-semibold text-rose-300">Ошибка векторизации каталога ({{ vectorStatus.provider }} / {{ vectorStatus.embedding_model }}):</p>
-        <p class="text-rose-200/90 font-mono text-[11px] break-all">{{ vectorStatus.last_error }}</p>
+    <!-- Search Bar (below vectorization block) -->
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div class="relative w-full sm:max-w-md">
+        <input
+          v-model="searchQuery"
+          @input="debounceSearch"
+          type="text"
+          placeholder="Поиск по поставщику или товару..."
+          class="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-xl pl-4 pr-9 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none transition-colors"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          @click="clearSearch"
+          class="absolute right-3 top-2.5 text-slate-400 hover:text-white text-xs cursor-pointer"
+          title="Очистить поиск"
+        >
+          ✕
+        </button>
+        <span v-else class="absolute right-3 top-2.5 text-slate-500 text-xs pointer-events-none">🔍</span>
+      </div>
+      <div class="text-xs text-slate-400">
+        Связок в базе: <span class="font-mono font-bold text-slate-200">{{ aliases.length }}</span>
       </div>
     </div>
 
@@ -84,7 +146,8 @@
         <div class="w-8 h-8 border-2 border-indigo-500/30 border-t-indigo-500 rounded-full animate-spin"></div>
       </div>
 
-      <table v-else class="w-full text-left text-sm text-slate-300">
+      <div v-else class="overflow-x-auto">
+        <table class="w-full text-left text-sm text-slate-300">
         <thead>
           <tr class="border-b border-slate-800 text-xs text-slate-400 uppercase tracking-wider bg-slate-950/40">
             <th class="px-6 py-4">Поставщик</th>
@@ -140,6 +203,7 @@
           </tr>
         </tbody>
       </table>
+      </div>
     </div>
   </div>
 </template>
@@ -166,6 +230,11 @@ const stoppingVectorize = ref(false)
 
 const isVectorizeBusy = computed(() => {
   return vectorizing.value || vectorStatus.value?.task_state === 'running'
+})
+
+const vectorProgressPercent = computed(() => {
+  if (!vectorStatus.value || !vectorStatus.value.total_products) return 0
+  return Math.min(100, Math.round((vectorStatus.value.vectorized_products / vectorStatus.value.total_products) * 100))
 })
 
 function stopPolling() {
@@ -278,6 +347,11 @@ function debounceSearch() {
   searchTimeout = setTimeout(() => {
     loadAliases()
   }, 400)
+}
+
+function clearSearch() {
+  searchQuery.value = ''
+  loadAliases()
 }
 
 async function deleteAlias(alias) {
