@@ -670,12 +670,15 @@ class TestVisionConnectionView(APIView):
 class VectorizeCatalogView(APIView):
     """
     POST: Запуск фоновой синхронизации и векторизации каталога товаров организации для pgvector.
-    GET: Получение статуса векторизации каталога (всего товаров, векторизовано, статус API).
+    GET: Получение статуса векторизации каталога (всего товаров, векторизовано, статус задачи и ошибки).
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         org = get_current_organization(request)
+        if not org:
+            return Response({"error": "Организация не найдена"}, status=status.HTTP_400_BAD_REQUEST)
+
         emb_service = EmbeddingService(org)
 
         total_count = IikoProductEmbedding.objects.filter(organization=org).count()
@@ -684,20 +687,45 @@ class VectorizeCatalogView(APIView):
             embedding__isnull=False
         ).count()
 
+        task_info = {}
+        try:
+            from django.core.cache import cache
+            task_info = cache.get(f"vectorize_catalog_state_{org.id}") or {}
+        except Exception:
+            task_info = {}
+
+        last_error = task_info.get("error") or ""
+        if not last_error and not emb_service.is_configured():
+            last_error = emb_service.get_configuration_error() or ""
+
         return Response({
             "organization_id": org.id,
             "total_products": total_count,
             "vectorized_products": vectorized_count,
             "is_vectorized": total_count > 0 and vectorized_count == total_count,
             "embedding_configured": emb_service.is_configured(),
-            "provider": org.vision_llm_provider or "gemini",
-            "model": org.vision_llm_model or "gemini-2.5-flash"
+            "provider": emb_service.provider,
+            "model": org.vision_llm_model or "gemini-2.5-flash",
+            "embedding_model": emb_service.model_name,
+            "task_state": task_info.get("state", "idle"),
+            "last_error": last_error,
         })
 
     def post(self, request):
         org = get_current_organization(request)
-        from apps.invoices.tasks import sync_and_vectorize_organization_task
+        if not org:
+            return Response({"error": "Организация не найдена"}, status=status.HTTP_400_BAD_REQUEST)
 
+        emb_service = EmbeddingService(org)
+        if not emb_service.is_configured():
+            return Response(
+                {"error": emb_service.get_configuration_error() or "Не настроен API-ключ для векторизации"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        from apps.invoices.tasks import sync_and_vectorize_organization_task, _set_vectorize_state
+
+        _set_vectorize_state(org.id, "running")
         sync_and_vectorize_organization_task.delay(org.id)
         return Response({
             "status": "started",

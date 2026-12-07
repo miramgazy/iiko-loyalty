@@ -211,6 +211,54 @@ class VectorizationTest(TestCase):
         self.assertIsNotNone(first.embedding)
         self.assertEqual(len(first.embedding), 768)
 
+    def test_gemini_embedding_001_payload_and_l2_normalization(self):
+        import math
+        from apps.invoices.services.embedding_service import (
+            GEMINI_EMBEDDING_MODEL, EMBEDDING_DIMENSIONS
+        )
+
+        self.assertEqual(GEMINI_EMBEDDING_MODEL, "gemini-embedding-001")
+        emb_service = EmbeddingService(self.org)
+        self.assertEqual(emb_service.model_name, "gemini-embedding-001")
+
+        captured = {}
+
+        class MockResp:
+            status_code = 200
+            text = ""
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"embeddings": [{"values": [3.0, 4.0] + [0.0] * (EMBEDDING_DIMENSIONS - 2)}]}
+
+        class MockClient:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def post(self, url, json=None, headers=None):
+                captured["url"] = url
+                captured["json"] = json
+                return MockResp()
+
+        with patch('apps.invoices.services.embedding_service.httpx.Client', MockClient):
+            vecs = emb_service.get_embeddings_batch(["Боржоми 0.33"])
+
+        self.assertIn("models/gemini-embedding-001:batchEmbedContents", captured["url"])
+        req_item = captured["json"]["requests"][0]
+        self.assertEqual(req_item["model"], "models/gemini-embedding-001")
+        self.assertEqual(req_item["outputDimensionality"], 768)
+
+        # Проверяем L2-нормализацию ([3, 4, 0...] -> [0.6, 0.8, 0...], норма = 1.0)
+        self.assertEqual(len(vecs), 1)
+        self.assertEqual(len(vecs[0]), 768)
+        self.assertAlmostEqual(vecs[0][0], 0.6, places=5)
+        self.assertAlmostEqual(vecs[0][1], 0.8, places=5)
+        norm = math.sqrt(sum(v * v for v in vecs[0]))
+        self.assertAlmostEqual(norm, 1.0, places=5)
+
 
 
 class IikoIncomingInvoiceServiceTest(TestCase):

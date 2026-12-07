@@ -2,6 +2,7 @@ import logging
 from datetime import datetime
 from celery import shared_task
 from django.utils import timezone
+from django.core.cache import cache
 
 from apps.invoices.models import Invoice, InvoiceItem, IikoProductEmbedding
 from apps.invoices.services.vision_service import VisionInvoiceService
@@ -154,6 +155,23 @@ def sync_and_vectorize_all_organizations_task():
             logger.error(f"Error queueing vectorization for org {org.id}: {e}")
 
 
+def _set_vectorize_state(org_id: int, state: str, error: str = "", processed: int = 0, total: int = 0):
+    try:
+        cache.set(
+            f"vectorize_catalog_state_{org_id}",
+            {
+                "state": state,
+                "error": error,
+                "processed": processed,
+                "total": total,
+                "updated_at": timezone.now().isoformat(),
+            },
+            timeout=3600,
+        )
+    except Exception:
+        pass
+
+
 @shared_task(name='apps.invoices.tasks.sync_and_vectorize_organization_task', bind=True, max_retries=2)
 def sync_and_vectorize_organization_task(self, org_id: int):
     """
@@ -167,113 +185,156 @@ def sync_and_vectorize_organization_task(self, org_id: int):
         return
 
     logger.info(f"Starting product sync and vectorization for organization {org.name} ({org_id})")
+    _set_vectorize_state(org_id, "running")
 
-    matching_service = InvoiceMatchingService(org)
-    raw_products = matching_service._fetch_products_from_iiko()
-    if not raw_products:
-        logger.warning(f"No products fetched from iiko for org {org_id}")
-        return
+    try:
+        matching_service = InvoiceMatchingService(org)
+        raw_products = matching_service._fetch_products_from_iiko()
+        if not raw_products:
+            msg = "Не удалось получить список товаров из iiko (каталог пуст или нет связи с сервером iiko)."
+            logger.warning(f"No products fetched from iiko for org {org_id}")
+            _set_vectorize_state(org_id, "error", error=msg)
+            return
 
-    logger.info(f"Fetched {len(raw_products)} filtered products for org {org_id}")
+        # Дедупликация по iiko_product_id, чтобы исключить IntegrityError при bulk_create
+        dedup_products = {}
+        for p in raw_products:
+            pid = str(p.get('id') or '').strip()
+            pname = (p.get('name') or '').strip()
+            if pid and pname and pid not in dedup_products:
+                dedup_products[pid] = p
 
-    # 1. Синхронизируем записи номенклатуры в БД
-    existing_embeddings = {
-        str(e.iiko_product_id): e
-        for e in IikoProductEmbedding.objects.filter(organization=org)
-    }
+        logger.info(f"Fetched {len(dedup_products)} unique filtered products for org {org_id}")
 
-    to_create = []
-    to_update = []
-    need_vectorization = []
+        # 1. Синхронизируем записи номенклатуры в БД
+        existing_embeddings = {
+            str(e.iiko_product_id): e
+            for e in IikoProductEmbedding.objects.filter(organization=org)
+        }
 
-    for p in raw_products:
-        pid = str(p['id'])
-        pname = p.get('name', '').strip()
-        pcode = p.get('code') or ''
-        punit = p.get('unit') or 'кг'
-        ptype = p.get('type') or 'GOODS'
-        containers = p.get('containers') or []
+        now = timezone.now()
+        to_create = []
+        to_update = []
+        need_vectorization = []
 
-        if pid in existing_embeddings:
-            obj = existing_embeddings[pid]
-            changed = False
-            if obj.name != pname:
-                obj.name = pname
-                obj.embedding = None  # Имя изменилось, нужен пересчет вектора
-                changed = True
-            if obj.code != pcode:
-                obj.code = pcode
-                changed = True
-            if obj.unit != punit:
-                obj.unit = punit
-                changed = True
-            if obj.product_type != ptype:
-                obj.product_type = ptype
-                changed = True
-            if changed:
-                to_update.append(obj)
-            if obj.embedding is None:
-                need_vectorization.append(obj)
-        else:
-            new_obj = IikoProductEmbedding(
-                organization=org,
-                iiko_product_id=pid,
-                name=pname,
-                code=pcode,
-                unit=punit,
-                product_type=ptype,
-                containers=containers,
-                embedding=None
+        for pid, p in dedup_products.items():
+            pname = (p.get('name') or '').strip()
+            pcode = p.get('code') or ''
+            punit = p.get('unit') or 'кг'
+            ptype = p.get('type') or 'GOODS'
+            containers = p.get('containers') or []
+
+            if pid in existing_embeddings:
+                obj = existing_embeddings[pid]
+                changed = False
+                if obj.name != pname:
+                    obj.name = pname
+                    obj.embedding = None  # Имя изменилось, нужен пересчет вектора
+                    changed = True
+                if obj.code != pcode:
+                    obj.code = pcode
+                    changed = True
+                if obj.unit != punit:
+                    obj.unit = punit
+                    changed = True
+                if obj.product_type != ptype:
+                    obj.product_type = ptype
+                    changed = True
+                if changed:
+                    obj.updated_at = now
+                    to_update.append(obj)
+                if obj.embedding is None:
+                    need_vectorization.append(obj)
+            else:
+                new_obj = IikoProductEmbedding(
+                    organization=org,
+                    iiko_product_id=pid,
+                    name=pname,
+                    code=pcode,
+                    unit=punit,
+                    product_type=ptype,
+                    containers=containers,
+                    embedding=None
+                )
+                to_create.append(new_obj)
+
+        if to_create:
+            created_objs = IikoProductEmbedding.objects.bulk_create(to_create, ignore_conflicts=True)
+            # Если БД не заполняет pk при bulk_create (или при ignore_conflicts), перечитываем без векторов
+            if any(obj.pk is None for obj in created_objs):
+                need_vectorization = list(
+                    IikoProductEmbedding.objects.filter(organization=org, embedding__isnull=True)
+                )
+            else:
+                need_vectorization.extend(created_objs)
+
+        if to_update:
+            IikoProductEmbedding.objects.bulk_update(
+                to_update, ['name', 'code', 'unit', 'product_type', 'embedding', 'updated_at']
             )
-            to_create.append(new_obj)
 
-    if to_create:
-        IikoProductEmbedding.objects.bulk_create(to_create)
-        # Добавляем созданные объекты в очередь на векторизацию
-        need_vectorization.extend(to_create)
-
-    if to_update:
-        IikoProductEmbedding.objects.bulk_update(
-            to_update, ['name', 'code', 'unit', 'product_type', 'embedding', 'updated_at']
+        logger.info(
+            f"Products catalog synced for org {org_id}: created {len(to_create)}, updated {len(to_update)}, "
+            f"need embeddings: {len(need_vectorization)}"
         )
 
-    logger.info(
-        f"Products catalog synced for org {org_id}: created {len(to_create)}, updated {len(to_update)}, "
-        f"need embeddings: {len(need_vectorization)}"
-    )
+        # 2. Вычисляем векторные эмбеддинги батчами
+        emb_service = EmbeddingService(org)
+        if not emb_service.is_configured():
+            err_msg = emb_service.get_configuration_error() or "Embedding API не настроен (отсутствует API-ключ)."
+            logger.warning(f"Embedding service not configured for org {org_id}: {err_msg}")
+            _set_vectorize_state(org_id, "error", error=err_msg, processed=0, total=len(need_vectorization))
+            return
 
-    # 2. Вычисляем векторные эмбеддинги батчами
-    emb_service = EmbeddingService(org)
-    if not emb_service.is_configured():
-        logger.warning(
-            f"Embedding service not configured for org {org_id} (missing API key). "
-            f"Catalog saved without vectors."
+        if not need_vectorization:
+            logger.info(f"All {len(dedup_products)} products for org {org_id} already have embeddings.")
+            _set_vectorize_state(org_id, "completed", processed=len(dedup_products), total=len(dedup_products))
+            return
+
+        batch_size = 50
+        total_needed = len(need_vectorization)
+        total_embedded = 0
+        last_error = ""
+        _set_vectorize_state(org_id, "running", processed=0, total=total_needed)
+
+        for i in range(0, total_needed, batch_size):
+            chunk = need_vectorization[i : i + batch_size]
+            texts = [item.name for item in chunk]
+            vectors = emb_service.get_embeddings_batch(texts, batch_size=batch_size)
+
+            updated_chunk = []
+            batch_now = timezone.now()
+            for item, vec in zip(chunk, vectors):
+                if vec is not None:
+                    item.embedding = vec
+                    item.updated_at = batch_now
+                    updated_chunk.append(item)
+
+            if updated_chunk:
+                IikoProductEmbedding.objects.bulk_update(updated_chunk, ['embedding', 'updated_at'])
+                total_embedded += len(updated_chunk)
+                _set_vectorize_state(org_id, "running", processed=total_embedded, total=total_needed)
+            elif emb_service.last_error:
+                last_error = emb_service.last_error
+                # При фатальных ошибках конфигурации/авторизации/модели (400/401/403/404) прерываем цикл сразу
+                if emb_service.last_http_status in (400, 401, 403, 404):
+                    logger.error(f"Aborting vectorization for org {org_id} due to fatal API error: {last_error}")
+                    _set_vectorize_state(
+                        org_id, "error", error=last_error, processed=total_embedded, total=total_needed
+                    )
+                    return
+
+        if total_embedded == 0 and last_error:
+            _set_vectorize_state(org_id, "error", error=last_error, processed=0, total=total_needed)
+        else:
+            _set_vectorize_state(org_id, "completed", error=last_error, processed=total_embedded, total=total_needed)
+
+        logger.info(
+            f"Successfully generated embeddings for {total_embedded}/{total_needed} "
+            f"products for org {org_id}"
         )
-        return
-
-    if not need_vectorization:
-        logger.info(f"All {len(raw_products)} products for org {org_id} already have embeddings.")
-        return
-
-    batch_size = 50
-    total_embedded = 0
-    for i in range(0, len(need_vectorization), batch_size):
-        chunk = need_vectorization[i : i + batch_size]
-        texts = [item.name for item in chunk]
-        vectors = emb_service.get_embeddings_batch(texts, batch_size=batch_size)
-
-        updated_chunk = []
-        for item, vec in zip(chunk, vectors):
-            if vec is not None:
-                item.embedding = vec
-                updated_chunk.append(item)
-
-        if updated_chunk:
-            IikoProductEmbedding.objects.bulk_update(updated_chunk, ['embedding', 'updated_at'])
-            total_embedded += len(updated_chunk)
-
-    logger.info(
-        f"Successfully generated embeddings for {total_embedded}/{len(need_vectorization)} "
-        f"products for org {org_id}"
-    )
+    except Exception as exc:
+        logger.exception(f"Unexpected error during vectorization for org {org_id}: {exc}")
+        _set_vectorize_state(org_id, "error", error=str(exc))
+        raise
 

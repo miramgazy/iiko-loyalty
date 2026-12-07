@@ -40,15 +40,27 @@
           </div>
           <button
             @click="triggerVectorize"
-            :disabled="vectorizing"
+            :disabled="isVectorizeBusy"
             class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
             title="Запустить векторизацию номенклатуры для умного семантического сопоставления"
           >
-            <span v-if="vectorizing" class="animate-spin text-xs">⏳</span>
+            <span v-if="isVectorizeBusy" class="animate-spin text-xs">⏳</span>
             <span v-else>⚡</span>
-            <span>{{ vectorizing ? 'Синхронизация...' : 'Векторизовать' }}</span>
+            <span>{{ isVectorizeBusy ? 'Синхронизация...' : 'Векторизовать' }}</span>
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- Vectorization Error Banner -->
+    <div
+      v-if="vectorStatus?.last_error"
+      class="p-3.5 rounded-xl bg-rose-950/50 border border-rose-800/70 text-rose-200 text-xs flex items-start gap-2.5"
+    >
+      <span class="text-sm leading-none mt-0.5">⚠️</span>
+      <div class="space-y-0.5">
+        <p class="font-semibold text-rose-300">Ошибка векторизации каталога ({{ vectorStatus.provider }} / {{ vectorStatus.embedding_model }}):</p>
+        <p class="text-rose-200/90 font-mono text-[11px] break-all">{{ vectorStatus.last_error }}</p>
       </div>
     </div>
 
@@ -119,7 +131,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import api from '@/services/api'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
@@ -131,9 +143,49 @@ const aliases = ref([])
 const loading = ref(true)
 const searchQuery = ref('')
 let searchTimeout = null
+let pollInterval = null
+let pollTicks = 0
 
 const vectorStatus = ref(null)
 const vectorizing = ref(false)
+
+const isVectorizeBusy = computed(() => {
+  return vectorizing.value || vectorStatus.value?.task_state === 'running'
+})
+
+function stopPolling() {
+  if (pollInterval) {
+    clearInterval(pollInterval)
+    pollInterval = null
+  }
+  pollTicks = 0
+}
+
+function startPolling() {
+  stopPolling()
+  pollTicks = 0
+  pollInterval = setInterval(async () => {
+    pollTicks += 1
+    const prevState = vectorStatus.value?.task_state
+    await loadVectorStatus()
+    const newState = vectorStatus.value?.task_state
+
+    if (newState === 'completed') {
+      stopPolling()
+      if (prevState === 'running') {
+        toast.success(`Векторизация завершена: ${vectorStatus.value.vectorized_products} / ${vectorStatus.value.total_products} поз.`)
+      }
+    } else if (newState === 'error') {
+      stopPolling()
+      if (prevState === 'running' && vectorStatus.value?.last_error) {
+        toast.error(`Ошибка векторизации: ${vectorStatus.value.last_error}`)
+      }
+    } else if (pollTicks >= 60) {
+      // Максимум ~3 минуты опроса
+      stopPolling()
+    }
+  }, 3000)
+}
 
 async function loadVectorStatus() {
   try {
@@ -141,6 +193,9 @@ async function loadVectorStatus() {
       params: { organization_id: auth.currentOrgId }
     })
     vectorStatus.value = res.data
+    if (res.data?.task_state === 'running' && !pollInterval) {
+      startPolling()
+    }
   } catch (e) {
     console.warn('Could not load vector status:', e)
   }
@@ -153,8 +208,10 @@ async function triggerVectorize() {
       organization_id: auth.currentOrgId
     })
     toast.success(res.data.message || 'Синхронизация и векторизация запущена!')
-    setTimeout(loadVectorStatus, 3000)
-    setTimeout(loadVectorStatus, 8000)
+    if (vectorStatus.value) {
+      vectorStatus.value = { ...vectorStatus.value, task_state: 'running', last_error: '' }
+    }
+    startPolling()
   } catch (e) {
     const err = e.response?.data?.error || 'Не удалось запустить векторизацию'
     toast.error(err)
@@ -205,5 +262,10 @@ function formatDate(iso) {
 onMounted(() => {
   loadAliases()
   loadVectorStatus()
+})
+
+onBeforeUnmount(() => {
+  stopPolling()
+  if (searchTimeout) clearTimeout(searchTimeout)
 })
 </script>
