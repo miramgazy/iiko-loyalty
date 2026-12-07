@@ -82,7 +82,7 @@ class Organization(models.Model):
     # SMS-Центр (SMSC) интеграция
     is_smsc_enabled = models.BooleanField("Включена отправка через SMS-Центр (SMSC)", default=False)
     smsc_login = models.CharField("SMSC Логин", max_length=128, blank=True, default="")
-    smsc_password = EncryptedCharField("SMSC Пароль / API Ключ", max_length=128, blank=True, null=True)
+    smsc_password = EncryptedCharField("SMSC Пароль / API Ключ", max_length=512, blank=True, null=True)
     smsc_sender = models.CharField("SMSC Имя отправителя (Sender)", max_length=64, blank=True, default="")
 
     # Модули (переключатели)
@@ -126,7 +126,7 @@ class Organization(models.Model):
     )
     llm_api_key = EncryptedCharField(
         "API ключ LLM",
-        max_length=255,
+        max_length=1024,
         blank=True,
         null=True
     )
@@ -158,7 +158,7 @@ class Organization(models.Model):
     )
     vision_llm_api_key = EncryptedCharField(
         "API ключ Vision LLM",
-        max_length=255,
+        max_length=1024,
         blank=True,
         null=True
     )
