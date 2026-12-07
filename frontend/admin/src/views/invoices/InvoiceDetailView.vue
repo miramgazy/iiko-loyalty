@@ -71,6 +71,17 @@
       </div>
     </div>
 
+    <!-- Processing Banner -->
+    <div
+      v-if="invoice?.status === 'pending' || invoice?.status === 'processing'"
+      class="p-3.5 rounded-xl bg-indigo-950/60 border border-indigo-700/70 text-indigo-200 text-xs flex items-center justify-between flex-shrink-0"
+    >
+      <div class="flex items-center gap-2.5">
+        <span class="w-3.5 h-3.5 border-2 border-indigo-400/30 border-t-indigo-400 rounded-full animate-spin flex-shrink-0"></span>
+        <span>Идёт AI-распознавание накладной и сопоставление товаров... Таблица обновится автоматически.</span>
+      </div>
+    </div>
+
     <!-- Error Banner if any -->
     <div v-if="invoice?.error_message" class="p-3.5 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-300 text-xs flex items-center justify-between flex-shrink-0">
       <div class="flex items-center gap-2">
@@ -1156,7 +1167,40 @@ function handleKeyDown(e) {
   }
 }
 
-async function loadInvoice() {
+let processingPollTimer = null
+let processingPollTicks = 0
+
+function stopProcessingPoll() {
+  if (processingPollTimer) {
+    clearInterval(processingPollTimer)
+    processingPollTimer = null
+  }
+  processingPollTicks = 0
+}
+
+function startProcessingPoll(notifyOnDone = false) {
+  stopProcessingPoll()
+  processingPollTicks = 0
+  processingPollTimer = setInterval(async () => {
+    processingPollTicks += 1
+    await loadInvoice(true)
+    const st = invoice.value?.status
+    if (st && st !== 'pending' && st !== 'processing') {
+      stopProcessingPoll()
+      if (notifyOnDone) {
+        if (st === 'failed') {
+          toast.error('Ошибка распознавания накладной')
+        } else {
+          toast.success('Распознавание завершено! Позиции накладной обновлены.')
+        }
+      }
+    } else if (processingPollTicks >= 60) {
+      stopProcessingPoll()
+    }
+  }, 2500)
+}
+
+async function loadInvoice(silent = false) {
   try {
     const res = await api.get(`/invoices/documents/${route.params.id}/`, {
       params: { organization_id: auth.currentOrgId }
@@ -1170,8 +1214,16 @@ async function loadInvoice() {
       newSupplierForm.value.inn = res.data.raw_supplier_inn || ''
     }
     syncDropdownTexts()
+
+    if ((res.data.status === 'pending' || res.data.status === 'processing') && !processingPollTimer) {
+      startProcessingPoll(true)
+    } else if (res.data.status !== 'pending' && res.data.status !== 'processing' && processingPollTimer) {
+      stopProcessingPoll()
+    }
   } catch (e) {
-    toast.error('Не удалось загрузить накладную')
+    if (!silent) {
+      toast.error('Не удалось загрузить накладную')
+    }
   }
 }
 
@@ -1295,7 +1347,7 @@ function onDocClick(e) {
 
 async function saveHeader() {
   try {
-    await api.patch(`/invoices/documents/${invoice.value.id}/update-header/`, {
+    const res = await api.patch(`/invoices/documents/${invoice.value.id}/update-header/`, {
       organization_id: auth.currentOrgId,
       invoice_number: invoice.value.invoice_number,
       invoice_date: invoice.value.invoice_date,
@@ -1303,6 +1355,17 @@ async function saveHeader() {
       iiko_store_id: invoice.value.iiko_store_id,
       has_different_stores: invoice.value.has_different_stores
     })
+    if (res.data) {
+      invoice.value = res.data
+      if (Array.isArray(res.data.items)) {
+        const currentIds = items.value.map(i => i.id).join(',')
+        const serverIds = res.data.items.map(i => i.id).join(',')
+        if (currentIds !== serverIds) {
+          items.value = res.data.items
+        }
+      }
+      syncDropdownTexts()
+    }
     toast.success('Параметры документа сохранены')
   } catch {
     toast.error('Не удалось сохранить параметры накладной')
@@ -1402,7 +1465,12 @@ async function updateItemValues(item, extra = {}) {
     }
     const res = await api.patch(`/invoices/documents/${invoice.value.id}/items/${item.id}/`, payload)
     Object.assign(item, res.data)
-  } catch {
+  } catch (e) {
+    if (e.response?.status === 404) {
+      toast.info('Позиции накладной обновились после распознавания — обновляем таблицу...')
+      await loadInvoice(true)
+      return
+    }
     toast.error('Ошибка пересчета строки')
   }
 }
@@ -1656,8 +1724,13 @@ async function reprocessInvoice() {
     await api.post(`/invoices/documents/${invoice.value.id}/reprocess/`, {
       organization_id: auth.currentOrgId
     })
+    if (invoice.value) {
+      invoice.value.status = 'processing'
+      invoice.value.status_display = 'Распознавание (AI)'
+      invoice.value.error_message = ''
+    }
     toast.success('Накладная отправлена на повторное распознавание')
-    setTimeout(loadInvoice, 3000)
+    startProcessingPoll(true)
   } catch {
     toast.error('Не удалось перезапустить распознавание')
   } finally {
@@ -1713,6 +1786,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopProcessingPoll()
   window.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('click', onDocClick)
 })
