@@ -259,6 +259,68 @@ class VectorizationTest(TestCase):
         norm = math.sqrt(sum(v * v for v in vecs[0]))
         self.assertAlmostEqual(norm, 1.0, places=5)
 
+    def test_match_items_batch_skips_known_and_batches_rerank(self):
+        supp_id = uuid.uuid4()
+        kb_prod_id = uuid.uuid4()
+        exact_prod_id = uuid.uuid4()
+        amb_prod_1 = uuid.uuid4()
+        amb_prod_2 = uuid.uuid4()
+
+        SupplierProductAlias.objects.create(
+            organization=self.org,
+            supplier_id=supp_id,
+            supplier_name="Поставщик 1",
+            raw_product_name="Сахар мешок",
+            normalized_raw_name="сахар мешок",
+            iiko_product_id=kb_prod_id,
+            iiko_product_name="Сахар песок 1кг",
+            default_packaging_coefficient=Decimal("5.0"),
+        )
+
+        mock_catalog = [
+            {"id": str(kb_prod_id), "name": "Сахар песок 1кг", "code": "001", "unit": "кг", "containers": []},
+            {"id": str(exact_prod_id), "name": "Вода Боржоми 0.33л", "code": "002", "unit": "шт", "containers": []},
+            {"id": str(amb_prod_1), "name": "Пиво Прага светлое кега", "code": "003", "unit": "л", "containers": []},
+            {"id": str(amb_prod_2), "name": "Пиво Прага темное кега", "code": "004", "unit": "л", "containers": []},
+        ]
+
+        items_data = [
+            {"raw_name": "Сахар мешок", "clean_name": "Сахар", "raw_amount": 2, "raw_price": 1000, "raw_sum": 2000},
+            {"raw_name": "Боржоми 0.33л", "clean_name": "Боржоми 0.33л", "raw_amount": 10, "raw_price": 500, "raw_sum": 5000},
+            {"raw_name": "Пиво Пражское разливное", "clean_name": "Пражское пиво", "raw_amount": 1, "raw_price": 15000, "raw_sum": 15000},
+        ]
+
+        service = InvoiceMatchingService(self.org)
+        with patch.object(InvoiceMatchingService, 'get_cached_products', return_value=mock_catalog), \
+             patch.object(InvoiceMatchingService, 'prefetch_query_embeddings', return_value={}) as mock_prefetch, \
+             patch.object(
+                 InvoiceMatchingService,
+                 '_rerank_batch_with_llm',
+                 return_value={2: {"item_idx": 2, "selected_index": 1, "confidence": 0.93, "reason": "совпадает"}},
+             ) as mock_rerank:
+            results = service.match_items_batch(items_data, supplier_id=str(supp_id))
+
+        self.assertEqual(len(results), 3)
+        # 1. База знаний
+        self.assertEqual(results[0]["match_source"], "knowledge_base")
+        self.assertEqual(results[0]["product_id"], str(kb_prod_id))
+        # 2. Точное лексическое совпадение
+        self.assertEqual(results[1]["match_status"], InvoiceItem.MATCH_STATUS_GREEN)
+        self.assertEqual(results[1]["product_id"], str(exact_prod_id))
+        # 3. Спорная строка разрешена батч-реранкером за 1 вызов
+        self.assertEqual(results[2]["match_source"], "llm_rerank")
+        self.assertEqual(results[2]["match_status"], InvoiceItem.MATCH_STATUS_GREEN)
+
+        # В эмбеддинги НЕ должны передаваться позиции из Базы знаний и точные совпадения
+        mock_prefetch.assert_called_once()
+        embedded_texts = mock_prefetch.call_args[0][0]
+        self.assertNotIn("Сахар мешок", embedded_texts)
+        self.assertNotIn("Боржоми 0.33л", embedded_texts)
+        self.assertIn("Пражское пиво", embedded_texts)
+
+        # Реранкер вызван ровно 1 раз для всей накладной
+        mock_rerank.assert_called_once()
+
 
 
 class IikoIncomingInvoiceServiceTest(TestCase):

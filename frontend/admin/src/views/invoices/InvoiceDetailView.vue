@@ -74,12 +74,21 @@
     <!-- Processing Banner -->
     <div
       v-if="invoice?.status === 'pending' || invoice?.status === 'processing'"
-      class="p-3.5 rounded-xl bg-indigo-950/60 border border-indigo-700/70 text-indigo-200 text-xs flex items-center justify-between flex-shrink-0"
+      class="p-3.5 rounded-xl bg-indigo-950/60 border border-indigo-700/70 text-indigo-200 text-xs flex items-center justify-between gap-3 flex-shrink-0"
     >
       <div class="flex items-center gap-2.5">
         <span class="w-3.5 h-3.5 border-2 border-indigo-400/30 border-t-indigo-400 rounded-full animate-spin flex-shrink-0"></span>
         <span>Идёт AI-распознавание накладной и сопоставление товаров... Таблица обновится автоматически.</span>
       </div>
+      <button
+        type="button"
+        @click="reprocessInvoice"
+        :disabled="reprocessing"
+        class="text-indigo-300 hover:text-white underline whitespace-nowrap cursor-pointer disabled:opacity-50"
+        title="Перезапустить распознавание, если задача зависла"
+      >
+        {{ reprocessing ? 'Запуск...' : 'Перезапустить' }}
+      </button>
     </div>
 
     <!-- Error Banner if any -->
@@ -1169,6 +1178,8 @@ function handleKeyDown(e) {
 
 let processingPollTimer = null
 let processingPollTicks = 0
+let isUnmounted = false
+let isPollFetching = false
 
 function stopProcessingPoll() {
   if (processingPollTimer) {
@@ -1179,32 +1190,56 @@ function stopProcessingPoll() {
 }
 
 function startProcessingPoll(notifyOnDone = false) {
+  if (isUnmounted || !route.params.id) return
   stopProcessingPoll()
   processingPollTicks = 0
   processingPollTimer = setInterval(async () => {
+    if (isUnmounted || !route.params.id) {
+      stopProcessingPoll()
+      return
+    }
+    if (isPollFetching) return
+    isPollFetching = true
     processingPollTicks += 1
-    await loadInvoice(true)
-    const st = invoice.value?.status
-    if (st && st !== 'pending' && st !== 'processing') {
-      stopProcessingPoll()
-      if (notifyOnDone) {
-        if (st === 'failed') {
-          toast.error('Ошибка распознавания накладной')
-        } else {
-          toast.success('Распознавание завершено! Позиции накладной обновлены.')
-        }
+    try {
+      await loadInvoice(true)
+      if (isUnmounted) {
+        stopProcessingPoll()
+        return
       }
-    } else if (processingPollTicks >= 60) {
-      stopProcessingPoll()
+      const st = invoice.value?.status
+      if (st && st !== 'pending' && st !== 'processing') {
+        stopProcessingPoll()
+        if (notifyOnDone) {
+          if (st === 'failed') {
+            toast.error('Ошибка распознавания накладной')
+          } else {
+            toast.success('Распознавание завершено! Позиции накладной обновлены.')
+          }
+        }
+      } else if (processingPollTicks >= 60) {
+        stopProcessingPoll()
+      }
+    } finally {
+      isPollFetching = false
     }
   }, 2500)
 }
 
 async function loadInvoice(silent = false) {
+  const docId = route.params.id
+  if (isUnmounted || !docId) {
+    stopProcessingPoll()
+    return
+  }
   try {
-    const res = await api.get(`/invoices/documents/${route.params.id}/`, {
+    const res = await api.get(`/invoices/documents/${docId}/`, {
       params: { organization_id: auth.currentOrgId }
     })
+    if (isUnmounted || String(route.params.id) !== String(docId)) {
+      stopProcessingPoll()
+      return
+    }
     invoice.value = res.data
     images.value = res.data.images || []
     items.value = res.data.items || []
@@ -1221,7 +1256,10 @@ async function loadInvoice(silent = false) {
       stopProcessingPoll()
     }
   } catch (e) {
-    if (!silent) {
+    if (e.response?.status === 404) {
+      stopProcessingPoll()
+    }
+    if (!silent && !isUnmounted) {
       toast.error('Не удалось загрузить накладную')
     }
   }
@@ -1786,6 +1824,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   stopProcessingPoll()
   window.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('click', onDocClick)

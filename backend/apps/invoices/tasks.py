@@ -67,35 +67,31 @@ def process_invoice_ocr_task(self, invoice_id: int):
             invoice.iiko_supplier_id = matched_supplier['id']
             invoice.iiko_supplier_name = matched_supplier['name']
 
-        # 4. Сопоставление строк товарных позиций
+        # 4. Пакетное сопоставление строк товарных позиций (0 лишних запросов на известные товары,
+        #    1 батч-запрос эмбеддингов + 1 батч-запрос LLM-реранкера)
         matching_service = InvoiceMatchingService(invoice.organization)
-        items_data = extracted_data.get('items', [])
+        raw_items_data = extracted_data.get('items', [])
+        valid_items = [
+            it for it in raw_items_data
+            if (it.get('raw_name') or '').strip() or (it.get('clean_name') or '').strip()
+        ]
+
+        match_results = matching_service.match_items_batch(
+            valid_items,
+            supplier_id=str(invoice.iiko_supplier_id) if invoice.iiko_supplier_id else None,
+        )
 
         # Очищаем старые строки, если это повторный запуск
         invoice.items.all().delete()
 
         created_items = []
-        for idx, it in enumerate(items_data, start=1):
-            raw_name = it.get('raw_name', '').strip()
-            clean_name = it.get('clean_name', '').strip()
-            if not raw_name and not clean_name:
-                continue
-
+        for idx, (it, match_res) in enumerate(zip(valid_items, match_results), start=1):
+            raw_name = (it.get('raw_name') or '').strip()
+            clean_name = (it.get('clean_name') or '').strip()
             raw_amount = float(it.get('raw_amount') or 0.0)
             raw_price = float(it.get('raw_price') or 0.0)
             raw_sum = float(it.get('raw_sum') or 0.0)
             raw_unit = str(it.get('raw_unit') or '')
-            packaging_hint = str(it.get('packaging_hint') or '')
-
-            match_res = matching_service.match_item(
-                raw_name=raw_name,
-                clean_name=clean_name,
-                supplier_id=str(invoice.iiko_supplier_id) if invoice.iiko_supplier_id else None,
-                raw_amount=raw_amount,
-                raw_price=raw_price,
-                raw_sum=raw_sum,
-                packaging_hint=packaging_hint
-            )
 
             created_items.append(
                 InvoiceItem(
