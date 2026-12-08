@@ -453,8 +453,78 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def parse_iiko_stores_with_departments(stores_xml: str, departments_xml: str = "") -> list:
+    """
+    Парсит XML складов iiko (/resto/api/corporation/stores) и подразделений (/resto/api/corporation/departments).
+    Форматирует название каждого склада как «Торговое предприятие - Склад».
+    """
+    departments_by_id = {}
+    if departments_xml:
+        try:
+            dept_root = ET.fromstring(departments_xml)
+            for elem in dept_root.findall('.//corporateItemDto'):
+                did = (elem.findtext('id') or '').strip()
+                dname = (elem.findtext('name') or '').strip()
+                dtype = (elem.findtext('type') or '').strip().upper()
+                dparent = (elem.findtext('parentId') or '').strip()
+                if did and dname:
+                    departments_by_id[did.lower()] = {
+                        "name": dname,
+                        "type": dtype,
+                        "parent_id": dparent.lower() if dparent else "",
+                    }
+        except ET.ParseError:
+            pass
+
+    def resolve_department_name(parent_id: str) -> str:
+        if not parent_id:
+            return ""
+        cur_id = parent_id.lower()
+        visited = set()
+        fallback_name = ""
+        for _ in range(6):
+            if not cur_id or cur_id in visited:
+                break
+            visited.add(cur_id)
+            node = departments_by_id.get(cur_id)
+            if not node:
+                break
+            if node["type"] == "DEPARTMENT":
+                return node["name"]
+            if not fallback_name and node["type"] not in ("CORPORATION",):
+                fallback_name = node["name"]
+            cur_id = node["parent_id"]
+        return fallback_name
+
+    stores = []
+    try:
+        root = ET.fromstring(stores_xml)
+        for elem in root.findall('.//corporateItemDto'):
+            sid = (elem.findtext('id') or '').strip()
+            name = (elem.findtext('name') or '').strip()
+            stype = (elem.findtext('type') or '').strip().upper()
+            parent_id = (elem.findtext('parentId') or '').strip()
+            if sid and name and stype in ('STORE', 'CENTRALSTORE'):
+                dept_name = resolve_department_name(parent_id)
+                if dept_name and not name.lower().startswith(dept_name.lower()):
+                    display_name = f"{dept_name} - {name}"
+                else:
+                    display_name = name
+                stores.append({
+                    "id": sid,
+                    "name": display_name,
+                    "raw_name": name,
+                    "department_name": dept_name,
+                })
+    except ET.ParseError:
+        pass
+
+    stores.sort(key=lambda s: (s["name"] or "").lower())
+    return stores
+
+
 class IikoStoresView(APIView):
-    """Список складов iiko Server."""
+    """Список складов iiko Server в формате «Торговое предприятие - Склад»."""
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
@@ -463,35 +533,43 @@ class IikoStoresView(APIView):
             return Response([])
 
         from django.core.cache import cache
-        cache_key = f"iiko_stores_{org.id}"
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return Response(cached)
+        force_refresh = request.query_params.get('refresh') == 'true'
+        cache_key = f"iiko_stores_v2_{org.id}"
+        if not force_refresh:
+            try:
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    return Response(cached)
+            except Exception:
+                pass
 
         stores = []
         try:
             auth = IikoServerAuthService(org)
             token = auth.get_access_token()
             base_url = org.iiko_server_url.rstrip('/')
-            url = f"{base_url}/resto/api/corporation/stores"
+            stores_url = f"{base_url}/resto/api/corporation/stores"
+            depts_url = f"{base_url}/resto/api/corporation/departments"
 
             with httpx.Client(timeout=20, verify=False) as client:
-                resp = client.get(url, params={"key": token})
-                if resp.status_code == 200:
-                    try:
-                        root = ET.fromstring(resp.text)
-                        for elem in root.findall('.//corporateItemDto'):
-                            sid = elem.findtext('id')
-                            name = elem.findtext('name')
-                            stype = elem.findtext('type')
-                            if sid and name and stype == 'STORE':
-                                stores.append({"id": sid, "name": name})
-                    except ET.ParseError:
-                        pass
+                stores_resp = client.get(stores_url, params={"key": token})
+                depts_xml = ""
+                try:
+                    depts_resp = client.get(depts_url, params={"key": token})
+                    if depts_resp.status_code == 200:
+                        depts_xml = depts_resp.text
+                except Exception as dept_err:
+                    logger.warning(f"Could not fetch iiko departments for org {org.id}: {dept_err}")
+
+                if stores_resp.status_code == 200:
+                    stores = parse_iiko_stores_with_departments(stores_resp.text, depts_xml)
         except Exception as e:
             logger.error(f"Error fetching stores for org {getattr(org, 'id', None)}: {e}")
 
-        cache.set(cache_key, stores, timeout=1800)
+        try:
+            cache.set(cache_key, stores, timeout=1800)
+        except Exception:
+            pass
         return Response(stores)
 
 

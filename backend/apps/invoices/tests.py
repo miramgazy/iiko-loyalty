@@ -321,6 +321,67 @@ class VectorizationTest(TestCase):
         # Реранкер вызван ровно 1 раз для всей накладной
         mock_rerank.assert_called_once()
 
+    def test_parse_iiko_stores_with_departments(self):
+        from apps.invoices.views import parse_iiko_stores_with_departments
+
+        departments_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <corporateItemDtoes>
+            <corporateItemDto>
+                <id>corp-1</id>
+                <name>Моя Сеть</name>
+                <type>CORPORATION</type>
+            </corporateItemDto>
+            <corporateItemDto>
+                <id>dept-1</id>
+                <parentId>corp-1</parentId>
+                <name>Суло Центр</name>
+                <type>DEPARTMENT</type>
+            </corporateItemDto>
+            <corporateItemDto>
+                <id>dept-2</id>
+                <parentId>corp-1</parentId>
+                <name>Суло Мега</name>
+                <type>DEPARTMENT</type>
+            </corporateItemDto>
+        </corporateItemDtoes>"""
+
+        stores_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <corporateItemDtoes>
+            <corporateItemDto>
+                <id>store-1</id>
+                <parentId>dept-1</parentId>
+                <name>Кухня</name>
+                <type>STORE</type>
+            </corporateItemDto>
+            <corporateItemDto>
+                <id>store-2</id>
+                <parentId>dept-2</parentId>
+                <name>Бар</name>
+                <type>STORE</type>
+            </corporateItemDto>
+            <corporateItemDto>
+                <id>store-3</id>
+                <parentId>dept-1</parentId>
+                <name>Суло Центр - Хозтовары</name>
+                <type>STORE</type>
+            </corporateItemDto>
+            <corporateItemDto>
+                <id>store-4</id>
+                <name>Общий склад</name>
+                <type>CENTRALSTORE</type>
+            </corporateItemDto>
+        </corporateItemDtoes>"""
+
+        parsed = parse_iiko_stores_with_departments(stores_xml, departments_xml)
+        by_id = {s["id"]: s for s in parsed}
+
+        self.assertEqual(by_id["store-1"]["name"], "Суло Центр - Кухня")
+        self.assertEqual(by_id["store-2"]["name"], "Суло Мега - Бар")
+        # Не должно дублировать префикс, если название уже начинается с Торгового предприятия
+        self.assertEqual(by_id["store-3"]["name"], "Суло Центр - Хозтовары")
+        # Центральный склад без parentId остается с исходным именем
+        self.assertEqual(by_id["store-4"]["name"], "Общий склад")
+
 
 
 class IikoIncomingInvoiceServiceTest(TestCase):

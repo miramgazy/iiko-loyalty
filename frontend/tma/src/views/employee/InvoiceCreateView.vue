@@ -73,8 +73,8 @@
         </span>
       </div>
 
-      <!-- 2. Warehouse / Store Selector -->
-      <div class="card-luxury p-4 flex flex-col gap-2 text-left mb-4">
+      <!-- 2. Warehouse / Store Searchable Selector -->
+      <div ref="storeDropdownRef" class="card-luxury p-4 flex flex-col gap-2 text-left mb-4 relative z-20">
         <label class="sheet-label flex items-center justify-between">
           <span>Склад оприходования в iiko</span>
           <span v-if="loadingStores" class="text-[10px] text-[color:var(--muted)] normal-case font-normal flex items-center gap-1">
@@ -82,23 +82,68 @@
             загрузка складов...
           </span>
         </label>
-        
+
         <div class="relative w-full">
-          <select 
-            v-model="selectedStoreId" 
-            class="sheet-input appearance-none pr-10 cursor-pointer"
+          <input
+            ref="storeInputRef"
+            v-model="storeSearchQuery"
+            @focus="openStoreDropdown"
+            @input="onStoreSearchInput"
+            type="text"
+            autocomplete="off"
+            placeholder="Введите название склада или предприятия..."
+            class="sheet-input pr-10"
+          />
+          <button
+            v-if="storeSearchQuery"
+            type="button"
+            @mousedown.prevent
+            @click="clearStoreSearch"
+            class="absolute inset-y-0 right-0 flex items-center px-3.5 text-[color:var(--muted)] hover:text-[color:var(--text)] text-xs cursor-pointer"
+            title="Очистить"
           >
-            <option value="" disabled>-- Выберите склад iiko --</option>
-            <option v-for="st in stores" :key="st.id" :value="String(st.id)">
-              {{ st.name }}
-            </option>
-          </select>
-          <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3.5 text-[color:var(--muted)]">
-            <svg class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
+            ✕
+          </button>
+          <div
+            v-else
+            @click="toggleStoreDropdown"
+            class="absolute inset-y-0 right-0 flex items-center px-3.5 text-[color:var(--muted)] cursor-pointer"
+          >
+            <svg class="w-4 h-4 transition-transform duration-150" :class="{ 'rotate-180': isStoreDropdownOpen }" viewBox="0 0 20 20" fill="currentColor">
               <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
             </svg>
           </div>
+
+          <!-- Searchable Dropdown List -->
+          <div
+            v-if="isStoreDropdownOpen"
+            class="absolute left-0 right-0 top-full mt-1.5 max-h-60 overflow-y-auto rounded-xl border border-[color:var(--border)] shadow-2xl z-30 divide-y divide-white/5"
+            style="background: var(--bg-secondary, #16161d);"
+          >
+            <div v-if="loadingStores" class="p-3 text-center text-xs text-[color:var(--muted)]">
+              Загрузка складов...
+            </div>
+            <div v-else-if="filteredStores.length === 0" class="p-3 text-center text-xs text-[color:var(--muted)]">
+              Склад не найден
+            </div>
+            <button
+              v-else
+              v-for="st in filteredStores"
+              :key="st.id"
+              type="button"
+              @mousedown.prevent
+              @click="selectStore(st)"
+              class="w-full text-left px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 transition-colors active:bg-white/10 cursor-pointer"
+              :class="String(selectedStoreId) === String(st.id)
+                ? 'bg-[color:var(--gold)]/15 text-[color:var(--gold)] font-bold'
+                : 'text-[color:var(--text)] hover:bg-white/5'"
+            >
+              <span class="leading-snug">{{ st.name }}</span>
+              <span v-if="String(selectedStoreId) === String(st.id)" class="text-[color:var(--gold)] font-black flex-shrink-0">✓</span>
+            </button>
+          </div>
         </div>
+
         <span class="text-[11px] text-[color:var(--muted)]">
           {{ selectedStoreName ? `Выбран: ${selectedStoreName}` : 'Выберите склад, куда фактически поступает товар' }}
         </span>
@@ -482,6 +527,11 @@ const filesList = ref([])
 const stores = ref([])
 const loadingStores = ref(false)
 const selectedStoreId = ref('')
+const storeSearchQuery = ref('')
+const isStoreDropdownOpen = ref(false)
+const storeFilterDirty = ref(false)
+const storeDropdownRef = ref(null)
+const storeInputRef = ref(null)
 
 const isSubmitting = ref(false)
 const isProcessingFiles = ref(false)
@@ -505,6 +555,67 @@ const selectedStoreName = computed(() => {
   const st = stores.value.find(s => String(s.id) === String(selectedStoreId.value))
   return st?.name || ''
 })
+
+const filteredStores = computed(() => {
+  if (!storeFilterDirty.value) {
+    return stores.value
+  }
+  const q = storeSearchQuery.value.trim().toLowerCase()
+  if (!q) {
+    return stores.value
+  }
+  const tokens = q.split(/\s+/).filter(Boolean)
+  return stores.value.filter(st => {
+    const hay = `${st.name || ''} ${st.department_name || ''} ${st.raw_name || ''}`.toLowerCase()
+    return tokens.every(tok => hay.includes(tok))
+  })
+})
+
+function openStoreDropdown() {
+  isStoreDropdownOpen.value = true
+  storeFilterDirty.value = false
+}
+
+function toggleStoreDropdown() {
+  if (isStoreDropdownOpen.value) {
+    isStoreDropdownOpen.value = false
+    storeSearchQuery.value = selectedStoreName.value
+    storeFilterDirty.value = false
+  } else {
+    openStoreDropdown()
+    storeInputRef.value?.focus()
+  }
+}
+
+function onStoreSearchInput() {
+  isStoreDropdownOpen.value = true
+  storeFilterDirty.value = true
+}
+
+function clearStoreSearch() {
+  storeSearchQuery.value = ''
+  storeFilterDirty.value = true
+  isStoreDropdownOpen.value = true
+  storeInputRef.value?.focus()
+}
+
+function selectStore(st) {
+  selectedStoreId.value = String(st.id)
+  storeSearchQuery.value = st.name
+  storeFilterDirty.value = false
+  isStoreDropdownOpen.value = false
+  triggerHaptic('selection')
+}
+
+function handleDocumentClick(e) {
+  if (storeDropdownRef.value && !storeDropdownRef.value.contains(e.target)) {
+    if (isStoreDropdownOpen.value) {
+      isStoreDropdownOpen.value = false
+      storeSearchQuery.value = selectedStoreName.value
+      storeFilterDirty.value = false
+    }
+  }
+}
 
 function triggerHaptic(type = 'impact', subtype = 'light') {
   const tg = window.Telegram?.WebApp
@@ -880,6 +991,8 @@ async function loadStores() {
     } else if (stores.value.length > 0) {
       selectedStoreId.value = String(stores.value[0].id)
     }
+    storeSearchQuery.value = selectedStoreName.value
+    storeFilterDirty.value = false
   } catch (e) {
     console.error('Error fetching stores:', e)
   } finally {
@@ -956,9 +1069,11 @@ function resetForm() {
 
 onMounted(() => {
   loadStores()
+  document.addEventListener('click', handleDocumentClick)
 })
 
 onBeforeUnmount(() => {
   stopCameraStream()
+  document.removeEventListener('click', handleDocumentClick)
 })
 </script>
