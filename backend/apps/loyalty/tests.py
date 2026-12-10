@@ -1498,7 +1498,7 @@ class TerminalPaymentOtpTests(APITestCase):
 
     @patch("apps.core.services.custom_otp_service.requests.post")
     @patch("apps.core.services.waba_service.dispatch_waba_notification")
-    def test_custom_otp_failure_does_not_auto_fallback_to_whatsapp(self, mock_waba, mock_post):
+    def test_custom_otp_failure_auto_fallbacks_to_whatsapp_when_waba_configured(self, mock_waba, mock_post):
         from unittest.mock import MagicMock
 
         mock_resp = MagicMock()
@@ -1506,11 +1506,13 @@ class TerminalPaymentOtpTests(APITestCase):
         mock_resp.text = '{"success": false, "error": "Нет push-токена клиента"}'
         mock_resp.json.return_value = {"success": False, "error": "Нет push-токена клиента"}
         mock_post.return_value = mock_resp
+        mock_waba.return_value = [{"success": True}]
 
         self.organization.is_waba_enabled = True
         self.organization.waba_access_token = "waba_tok"
         self.organization.waba_phone_number_id = "waba_phone"
         self.organization.is_custom_otp_enabled = True
+        self.organization.custom_otp_channel_name = "Мобильное приложение"
         self.organization.custom_otp_webhook_url = "https://partner-app.example.com/api/otp"
         self.organization.custom_otp_token = "otp_secret"
         self.organization.save()
@@ -1527,9 +1529,95 @@ class TerminalPaymentOtpTests(APITestCase):
             {"terminal_id": str(self.terminal.terminal_id), "phone": "+77018887766", "amount": 200},
             HTTP_X_TERMINAL_SECRET="test_secret_123",
         )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["status"], "success")
+        self.assertEqual(res.data["channel"], "whatsapp")
+        self.assertEqual(res.data["channel_label"], "WhatsApp")
+        self.assertFalse(res.data["whatsapp_fallback_available"])
+        self.assertTrue(res.data["fallback_triggered"])
+        self.assertIn("Нет push-токена клиента", res.data["fallback_reason"])
+        mock_waba.assert_called_once()
+
+        # Verify code sent to WABA actually verifies the OTP session
+        sent_code = mock_waba.call_args.kwargs["actual_payload"]["auth_code"]
+        res_verify = self.client.post(
+            "/api/loyalty/terminal/verify-code/",
+            {"session_id": res.data["session_id"], "code": sent_code},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_verify.data["verified"])
+
+    @patch("apps.core.services.custom_otp_service.requests.post")
+    def test_custom_otp_failure_returns_error_when_waba_not_configured(self, mock_post):
+        from unittest.mock import MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.text = '{"success": false, "error": "Нет push-токена клиента"}'
+        mock_resp.json.return_value = {"success": False, "error": "Нет push-токена клиента"}
+        mock_post.return_value = mock_resp
+
+        self.organization.is_waba_enabled = False
+        self.organization.waba_access_token = ""
+        self.organization.waba_phone_number_id = ""
+        self.organization.is_custom_otp_enabled = True
+        self.organization.custom_otp_webhook_url = "https://partner-app.example.com/api/otp"
+        self.organization.custom_otp_token = "otp_secret"
+        self.organization.save()
+
+        Customer.objects.create(
+            organization=self.organization,
+            phone="+77018887765",
+            first_name="Алия",
+            loyalty_balance=1000.0,
+        )
+
+        res = self.client.post(
+            "/api/loyalty/terminal/request-code/",
+            {"terminal_id": str(self.terminal.terminal_id), "phone": "+77018887765", "amount": 200},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("Нет push-токена клиента", res.data["message"])
-        mock_waba.assert_not_called()
+
+    @patch("apps.core.services.custom_otp_service.requests.post")
+    @patch("apps.core.services.waba_service.dispatch_waba_notification")
+    def test_custom_otp_failure_and_waba_no_whatsapp_returns_combined_error(self, mock_waba, mock_post):
+        from unittest.mock import MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 500
+        mock_resp.text = 'Internal Server Error'
+        mock_resp.json.side_effect = ValueError("not json")
+        mock_post.return_value = mock_resp
+        mock_waba.return_value = [{"success": False, "is_not_on_whatsapp": True, "error": "not on whatsapp"}]
+
+        self.organization.is_waba_enabled = True
+        self.organization.waba_access_token = "waba_tok"
+        self.organization.waba_phone_number_id = "waba_phone"
+        self.organization.is_custom_otp_enabled = True
+        self.organization.custom_otp_channel_name = "Push App"
+        self.organization.custom_otp_webhook_url = "https://partner-app.example.com/api/otp"
+        self.organization.custom_otp_token = "otp_secret"
+        self.organization.save()
+
+        Customer.objects.create(
+            organization=self.organization,
+            phone="+77018887764",
+            first_name="Алия",
+            loyalty_balance=1000.0,
+        )
+
+        res = self.client.post(
+            "/api/loyalty/terminal/request-code/",
+            {"terminal_id": str(self.terminal.terminal_id), "phone": "+77018887764", "amount": 200},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(res.data["error_code"], "NO_WHATSAPP")
+        self.assertIn("Push App", res.data["message"])
+        self.assertIn("нет WhatsApp", res.data["message"])
 
     @patch("apps.core.services.waba_service.dispatch_waba_notification")
     def test_terminal_resend_whatsapp_fallback_sends_same_code_after_delay(self, mock_waba):

@@ -322,18 +322,24 @@ class TerminalRequestCodeView(APIView):
         )
 
         # 6. Delivery routing
-        # If priority custom OTP channel (Webhook) is enabled, use ONLY it initially
-        # (Telegram/WABA/SMS are skipped; WhatsApp remains available as a manual fallback button on POS after 15s)
+        # If priority custom OTP channel (Webhook) is enabled:
+        #   - Telegram and SMS are skipped.
+        #   - Primary delivery goes through CustomOtpWebhookService.
+        #   - If external webhook succeeds -> POS shows custom channel & reveals manual WhatsApp button after 15s.
+        #   - If external webhook fails/rejects/times out -> automatically fall back to WhatsApp (WABA) if configured.
         channel = None
         channel_label = ""
         delivery_error = None
         delivery_error_code = None
         not_on_whatsapp = False
+        fallback_triggered = False
+        fallback_reason = ""
         card_number = (customer.iiko_card_number or "") if customer else ""
 
         if org.is_custom_otp_enabled:
             from apps.core.services.custom_otp_service import CustomOtpWebhookService
             custom_service = CustomOtpWebhookService(org)
+            custom_channel_name = custom_service.channel_name
             custom_res = custom_service.send_otp(
                 phone=clean_phone,
                 code=code,
@@ -348,10 +354,82 @@ class TerminalRequestCodeView(APIView):
             )
             if custom_res.get("success"):
                 channel = "custom"
-                channel_label = custom_res.get("channel_label") or org.custom_otp_channel_name or "Мобильное приложение"
+                channel_label = custom_res.get("channel_label") or custom_channel_name
             else:
-                delivery_error = custom_res.get("error") or "Не удалось отправить код через внешний сервис."
-                delivery_error_code = custom_res.get("error_code") or "CUSTOM_OTP_DELIVERY_FAILED"
+                custom_err = custom_res.get("error") or f"Внешний сервис «{custom_channel_name}» не смог доставить код."
+                custom_err_code = custom_res.get("error_code") or "CUSTOM_OTP_DELIVERY_FAILED"
+                delivery_error = custom_err
+                delivery_error_code = custom_err_code
+                logger.warning(
+                    f"[TerminalRequestCode] Custom OTP failed ({custom_err_code}) for {clean_phone} "
+                    f"(org {org.slug}): {custom_err}"
+                )
+
+                # Automatic fallback to WhatsApp (WABA) if configured
+                if org.is_waba_configured:
+                    try:
+                        from apps.core.services.waba_service import dispatch_waba_notification
+                        waba_payload = {
+                            'phone': clean_phone,
+                            'text': code,
+                            'auth_code': code,
+                            'amount': str(amount),
+                            'org_name': org.name
+                        }
+                        results = dispatch_waba_notification(
+                            org=org,
+                            event_type='auth_code',
+                            actual_payload=waba_payload,
+                            recipient_phone=clean_phone
+                        )
+                        waba_success = False
+                        if results and any(r.get('success') for r in results):
+                            waba_success = True
+                        else:
+                            for r in results:
+                                if r.get('is_not_on_whatsapp'):
+                                    not_on_whatsapp = True
+                                    break
+                                err_msg = str(r.get('error') or '').lower()
+                                if 'not on whatsapp' in err_msg or 'not a valid whatsapp user' in err_msg or '131026' in err_msg:
+                                    not_on_whatsapp = True
+                                    break
+
+                        if waba_success:
+                            channel = "whatsapp"
+                            channel_label = "WhatsApp"
+                            fallback_triggered = True
+                            fallback_reason = custom_err
+                            otp.whatsapp_fallback_sent_at = timezone.now()
+                            logger.info(
+                                f"[TerminalRequestCode] Automatic WhatsApp fallback succeeded for {clean_phone} "
+                                f"(org {org.slug}) after custom OTP error: {custom_err_code}"
+                            )
+                        else:
+                            waba_err = results[0].get('error') if results else "Шаблон WhatsApp не настроен или ошибка отправки"
+                            logger.warning(
+                                f"[TerminalRequestCode] Automatic WhatsApp fallback also failed for {clean_phone}: "
+                                f"{waba_err} (not_on_whatsapp={not_on_whatsapp})"
+                            )
+                            if not_on_whatsapp:
+                                delivery_error_code = "NO_WHATSAPP"
+                                delivery_error = (
+                                    f"Внешний канал «{custom_channel_name}» не сработал ({custom_err}), "
+                                    f"а у клиента с номером {mask_phone(clean_phone)} нет WhatsApp."
+                                )
+                            else:
+                                delivery_error_code = "CUSTOM_OTP_AND_WHATSAPP_FAILED"
+                                delivery_error = (
+                                    f"Внешний канал «{custom_channel_name}» не сработал ({custom_err}), "
+                                    f"резервная отправка в WhatsApp также не удалась: {waba_err}"
+                                )
+                    except Exception as e:
+                        logger.error(f"[TerminalRequestCode] Automatic WhatsApp fallback exception: {e}")
+                        delivery_error_code = "CUSTOM_OTP_AND_WHATSAPP_FAILED"
+                        delivery_error = (
+                            f"Внешний канал «{custom_channel_name}» не сработал ({custom_err}), "
+                            f"ошибка резервной отправки в WhatsApp: {e}"
+                        )
         else:
             # Standard cascading delivery: Telegram -> WhatsApp -> SMS-Center
             # Priority 1: Telegram
@@ -452,7 +530,10 @@ class TerminalRequestCodeView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         otp.channel = channel
-        otp.save(update_fields=['channel'])
+        update_fields = ['channel']
+        if otp.whatsapp_fallback_sent_at:
+            update_fields.append('whatsapp_fallback_sent_at')
+        otp.save(update_fields=update_fields)
 
         return Response({
             "status": "success",
@@ -460,6 +541,8 @@ class TerminalRequestCodeView(APIView):
             "channel": channel,
             "channel_label": channel_label,
             "whatsapp_fallback_available": bool(channel == "custom" and org.is_waba_configured),
+            "fallback_triggered": fallback_triggered,
+            "fallback_reason": fallback_reason,
             "phone_masked": mask_phone(clean_phone),
             "expires_in_seconds": 180,
             "balance": customer_balance,
