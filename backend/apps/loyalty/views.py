@@ -12,7 +12,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.core.models import Organization
 from apps.core.utils import normalize_phone
-from apps.loyalty.models import Customer, IikoWebhookLog, LoyaltyProgram, OnboardingVerificationCode, CustomerWallet
+from apps.loyalty.models import Customer, IikoWebhookLog, LoyaltyProgram, OnboardingVerificationCode, CustomerWallet, WebTelegramAuthSession
 from apps.loyalty.serializers import CustomerSerializer, LoyaltyProgramSerializer
 from apps.loyalty.utils import resolve_customer_tier
 from apps.loyalty.views_utils import validate_tg_init_data, get_tokens_for_customer
@@ -349,6 +349,37 @@ class TmaWebhookView(APIView):
                         answer_callback_query(org.tg_bot_token, callback_id, "Пользователь не найден")
                         return Response({"error": "Customer not found"}, status=status.HTTP_404_NOT_FOUND)
 
+            elif callback_data.startswith('webauth_confirm_') and chat_id:
+                start_token = callback_data[len('webauth_confirm_'):].strip()
+                web_session = WebTelegramAuthSession.objects.filter(
+                    organization=org,
+                    start_token=start_token,
+                    status=WebTelegramAuthSession.STATUS_AWAITING_CONFIRM,
+                    expires_at__gt=timezone.now()
+                ).first()
+                if not web_session or (web_session.telegram_id and web_session.telegram_id != chat_id):
+                    answer_callback_query(
+                        org.tg_bot_token,
+                        callback_id,
+                        "Ссылка устарела. Запросите вход на сайте снова."
+                    )
+                    return Response({"status": "expired"}, status=status.HTTP_200_OK)
+
+                tg_first = (from_user.get('first_name') or web_session.tg_first_name or '').strip()
+                tg_last = (from_user.get('last_name') or web_session.tg_last_name or '').strip()
+                _finalize_web_tg_auth_session(
+                    session=web_session,
+                    org=org,
+                    tg_user_id=chat_id,
+                    raw_phone=web_session.phone,
+                    tg_first_name=tg_first,
+                    tg_last_name=tg_last,
+                )
+                _send_web_tg_auth_done_message(org, chat_id, web_session, remove_keyboard=False)
+                confirm_toast = "Кіру расталды!" if web_session.language == 'kz' else "Вход подтверждён!"
+                answer_callback_query(org.tg_bot_token, callback_id, confirm_toast)
+                return Response({"status": "success"}, status=status.HTTP_200_OK)
+
             elif callback_data.startswith('create_order_') and chat_id:
                 product_uuid = callback_data.replace('create_order_', '')
                 from apps.inventory.models import ProductInventoryRule, PurchaseOrder, PurchaseOrderItem
@@ -390,9 +421,142 @@ class TmaWebhookView(APIView):
             send_telegram_message(org.tg_bot_token, chat_id, reply_text)
             return Response({"status": "success"}, status=status.HTTP_200_OK)
 
+        # Web onboarding Telegram deep-link: /start webauth_<start_token>
+        if text.startswith('/start webauth_') and chat_id:
+            start_token = text[len('/start webauth_'):].strip().split()[0]
+            web_session = WebTelegramAuthSession.objects.filter(
+                organization=org,
+                start_token=start_token,
+                status__in=[
+                    WebTelegramAuthSession.STATUS_PENDING,
+                    WebTelegramAuthSession.STATUS_AWAITING_CONTACT,
+                    WebTelegramAuthSession.STATUS_AWAITING_CONFIRM,
+                ],
+                expires_at__gt=timezone.now()
+            ).first()
+
+            if not web_session:
+                send_telegram_message(
+                    org.tg_bot_token,
+                    chat_id,
+                    "Ссылка для входа устарела. Вернитесь на сайт и нажмите «Войти через Telegram» ещё раз."
+                )
+                return Response({"status": "expired"}, status=status.HTTP_200_OK)
+
+            from_user = message.get('from', {})
+            tg_user_id = from_user.get('id') or chat_id
+            tg_first_name = (from_user.get('first_name') or '').strip()
+            tg_last_name = (from_user.get('last_name') or '').strip()
+
+            existing_tg_customer = Customer.objects.filter(
+                organization=org,
+                telegram_id=tg_user_id
+            ).exclude(phone__isnull=True).exclude(phone='').first()
+
+            if existing_tg_customer:
+                web_session.telegram_id = tg_user_id
+                web_session.phone = existing_tg_customer.phone
+                web_session.tg_first_name = tg_first_name
+                web_session.tg_last_name = tg_last_name
+                web_session.customer = existing_tg_customer
+                web_session.status = WebTelegramAuthSession.STATUS_AWAITING_CONFIRM
+                web_session.save(update_fields=[
+                    'telegram_id', 'phone', 'tg_first_name', 'tg_last_name',
+                    'customer', 'status', 'updated_at'
+                ])
+
+                if web_session.language == 'kz':
+                    prompt_text = f"<b>{org.name}</b> жүйесіне кіруді растау үшін төмендегі батырманы басыңыз:"
+                    btn_label = "✅ Кіру"
+                else:
+                    prompt_text = f"Чтобы войти в <b>{org.name}</b>, нажмите кнопку ниже:"
+                    btn_label = "✅ Войти"
+
+                send_telegram_message(
+                    org.tg_bot_token,
+                    chat_id,
+                    prompt_text,
+                    inline_keyboard=[[{"text": btn_label, "callback_data": f"webauth_confirm_{web_session.start_token}"}]]
+                )
+                return Response({"status": "awaiting_confirm"}, status=status.HTTP_200_OK)
+
+            # New guest or guest without phone: request verified phone contact
+            web_session.telegram_id = tg_user_id
+            web_session.tg_first_name = tg_first_name
+            web_session.tg_last_name = tg_last_name
+            web_session.status = WebTelegramAuthSession.STATUS_AWAITING_CONTACT
+            web_session.save(update_fields=[
+                'telegram_id', 'tg_first_name', 'tg_last_name', 'status', 'updated_at'
+            ])
+
+            if web_session.language == 'kz':
+                prompt_text = (
+                    f"<b>{org.name}</b> жүйесіне кіру үшін мобильді нөміріңізбен бөлісіңіз: "
+                    f"енгізу жолының астындағы «📱 Нөмірмен бөлісу» батырмасын басыңыз.\n\n"
+                    f"Егер батырма көрінбесе, енгізу жолының оң жағындағы пернетақта ⌨️ белгішесін басыңыз."
+                )
+                btn_label = "📱 Нөмірмен бөлісу"
+            else:
+                prompt_text = (
+                    f"Чтобы войти в <b>{org.name}</b>, поделитесь своим мобильным номером: "
+                    f"нажмите кнопку «📱 Поделиться номером» под полем ввода.\n\n"
+                    f"Если кнопки не видно, нажмите значок клавиатуры ⌨️ справа в поле ввода."
+                )
+                btn_label = "📱 Поделиться номером"
+
+            send_telegram_message(
+                org.tg_bot_token,
+                chat_id,
+                prompt_text,
+                reply_markup={
+                    "keyboard": [[{"text": btn_label, "request_contact": True}]],
+                    "resize_keyboard": True,
+                    "one_time_keyboard": True,
+                }
+            )
+            return Response({"status": "awaiting_contact"}, status=status.HTTP_200_OK)
+
         contact = message.get('contact')
         if not contact:
             return Response({"status": "ignored"}, status=status.HTTP_200_OK)
+
+        # Check if this contact belongs to an active Web Onboarding Telegram auth session
+        sender_id = message.get('from', {}).get('id')
+        active_web_session = None
+        if sender_id:
+            active_web_session = WebTelegramAuthSession.objects.filter(
+                organization=org,
+                telegram_id=sender_id,
+                status=WebTelegramAuthSession.STATUS_AWAITING_CONTACT,
+                expires_at__gt=timezone.now()
+            ).order_by('-created_at').first()
+
+        if active_web_session:
+            contact_user_id = contact.get('user_id')
+            phone_number = contact.get('phone_number')
+            if not phone_number or contact_user_id != sender_id:
+                warn_text = (
+                    "Өтінеміз, басқа контактіні жібермей, төмендегі «📱 Нөмірмен бөлісу» батырмасы арқылы өз нөміріңізді жіберіңіз."
+                    if active_web_session.language == 'kz'
+                    else "Пожалуйста, отправьте именно свой номер телефона, нажав кнопку «📱 Поделиться номером» под полем ввода."
+                )
+                send_telegram_message(org.tg_bot_token, chat_id, warn_text)
+                return Response({"status": "invalid_contact_owner"}, status=status.HTTP_200_OK)
+
+            from_user = message.get('from', {})
+            tg_first = (contact.get('first_name') or from_user.get('first_name') or active_web_session.tg_first_name or '').strip()
+            tg_last = (contact.get('last_name') or from_user.get('last_name') or active_web_session.tg_last_name or '').strip()
+
+            _finalize_web_tg_auth_session(
+                session=active_web_session,
+                org=org,
+                tg_user_id=sender_id,
+                raw_phone=phone_number,
+                tg_first_name=tg_first,
+                tg_last_name=tg_last,
+            )
+            _send_web_tg_auth_done_message(org, chat_id, active_web_session, remove_keyboard=True)
+            return Response({"status": "success"}, status=status.HTTP_200_OK)
 
         tg_user_id = contact.get('user_id') or message.get('from', {}).get('id')
         phone_number = contact.get('phone_number')
@@ -468,14 +632,16 @@ def answer_callback_query(bot_token, callback_query_id, text=None):
     except Exception:
         pass
 
-def send_telegram_message(bot_token, chat_id, text, inline_keyboard=None):
+def send_telegram_message(bot_token, chat_id, text, inline_keyboard=None, reply_markup=None):
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML"
     }
-    if inline_keyboard:
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    elif inline_keyboard:
         payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
     try:
         res = requests.post(url, json=payload, timeout=5)
@@ -891,10 +1057,10 @@ class OwnerDashboardView(APIView):
         # New registrations today
         new_registrations_today = Customer.objects.filter(organization=org, created_at__date=today).count()
         
-        # Web onboarding users
+        # Web onboarding users (both WhatsApp and Telegram web flows)
         web_onboarding_users = Customer.objects.filter(
             organization=org,
-            onboarding_source='web'
+            onboarding_source__in=['web', 'web_telegram']
         ).count()
 
         # Google Wallet users
@@ -956,6 +1122,10 @@ class WebOnboardingInfoView(APIView):
             "slug": org.slug,
             "is_web_onboarding_enabled": org.is_web_onboarding_enabled,
             "is_waba_configured": org.is_waba_configured,
+            "is_tg_bot_configured": org.is_tg_bot_configured,
+            "is_whatsapp_auth_enabled": org.is_web_whatsapp_auth_enabled,
+            "is_telegram_auth_enabled": org.is_web_telegram_auth_enabled,
+            "tg_bot_username": org.tg_bot_username or "",
             "is_google_wallet_enabled": org.is_google_wallet_enabled,
             "is_apple_wallet_enabled": org.is_apple_wallet_enabled,
             "tma_link": org.get_tma_link(),
@@ -1219,6 +1389,12 @@ class WebOnboardingVerifyView(APIView):
         if not clean_phone or not code:
             return Response({"error": "Номер телефона и код обязательны"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Validate personal data consent if explicitly passed as False
+        if request.data.get('consent_accepted') is False:
+            return Response({
+                "error": "Для завершения регистрации необходимо согласие на обработку персональных данных"
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         # Verify OTP
         ten_mins_ago = timezone.now() - datetime.timedelta(minutes=10)
         verification = OnboardingVerificationCode.objects.filter(
@@ -1388,6 +1564,455 @@ class WebOnboardingWalletView(APIView):
             })
 
         return Response({"error": "Неизвестный тип кошелька"}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _build_web_onboarding_return_url(org, exchange_code):
+    from django.conf import settings as django_settings
+    domain = (getattr(django_settings, 'WEBHOOK_DOMAIN', '') or '').strip().rstrip('/')
+    if not domain:
+        return None
+    if not domain.startswith('http://') and not domain.startswith('https://'):
+        domain = f"https://{domain}"
+    if not domain.startswith('https://') or 'localhost' in domain or '127.0.0.1' in domain:
+        return None
+    return f"{domain}/join/{org.slug}?tg_auth={exchange_code}"
+
+
+def _send_web_tg_auth_done_message(org, chat_id, session, remove_keyboard=True):
+    return_url = _build_web_onboarding_return_url(org, session.exchange_code) if session.exchange_code else None
+    if session.language == 'kz':
+        done_text = f"Дайын! <b>{org.name}</b> парақшасына оралып, тіркелуді жалғастырыңыз ✅"
+        confirm_short = "✓ Нөмір расталды!"
+        btn_text = "🌐 Браузерде ашу"
+    else:
+        done_text = f"Готово! Вернитесь в браузер, чтобы продолжить в <b>{org.name}</b> ✅"
+        confirm_short = "✓ Номер подтверждён!"
+        btn_text = "🌐 Открыть в браузере"
+
+    if remove_keyboard and return_url:
+        send_telegram_message(
+            org.tg_bot_token,
+            chat_id,
+            confirm_short,
+            reply_markup={"remove_keyboard": True}
+        )
+        send_telegram_message(
+            org.tg_bot_token,
+            chat_id,
+            done_text,
+            inline_keyboard=[[{"text": btn_text, "url": return_url}]]
+        )
+    elif remove_keyboard:
+        send_telegram_message(
+            org.tg_bot_token,
+            chat_id,
+            done_text,
+            reply_markup={"remove_keyboard": True}
+        )
+    elif return_url:
+        send_telegram_message(
+            org.tg_bot_token,
+            chat_id,
+            done_text,
+            inline_keyboard=[[{"text": btn_text, "url": return_url}]]
+        )
+    else:
+        send_telegram_message(org.tg_bot_token, chat_id, done_text)
+
+
+def _finalize_web_tg_auth_session(session, org, tg_user_id, raw_phone, tg_first_name='', tg_last_name=''):
+    """
+    Safely resolves/merges/creates Customer upon Telegram contact share or repeat login confirmation,
+    preserving phone + telegram_id, and transitions WebTelegramAuthSession to either
+    STATUS_COMPLETED (existing onboarded customer with valid name) or STATUS_NEEDS_DETAILS.
+    """
+    from django.db import transaction
+    from apps.loyalty.utils import is_valid_name, generate_unique_card_number
+
+    clean_phone = normalize_phone(raw_phone)
+    with transaction.atomic():
+        customer_by_phone = Customer.objects.filter(organization=org, phone=clean_phone).first() if clean_phone else None
+        customer_by_tg = Customer.objects.filter(organization=org, telegram_id=tg_user_id).first() if tg_user_id else None
+
+        is_existing = False
+        customer = None
+
+        if customer_by_phone and customer_by_tg and customer_by_phone.id != customer_by_tg.id:
+            customer = merge_customers(primary=customer_by_phone, secondary=customer_by_tg)
+            is_existing = True
+        elif customer_by_phone:
+            customer = customer_by_phone
+            is_existing = True
+            if tg_user_id and not customer.telegram_id:
+                customer.telegram_id = tg_user_id
+                customer.save(update_fields=['telegram_id'])
+        elif customer_by_tg:
+            customer = customer_by_tg
+            is_existing = bool(customer.phone)
+            if clean_phone and customer.phone != clean_phone:
+                customer.phone = clean_phone
+                customer.save(update_fields=['phone'])
+        else:
+            # Brand new guest: immediately persist phone + telegram_id so phone is never lost,
+            # while leaving iiko_card_number empty until the guest confirms Name/Birthday/Consent.
+            valid_first = tg_first_name if is_valid_name(tg_first_name, required=True) else ''
+            valid_last = tg_last_name if is_valid_name(tg_last_name, required=False) else ''
+            customer = Customer.objects.create(
+                organization=org,
+                telegram_id=tg_user_id,
+                phone=clean_phone,
+                first_name=valid_first,
+                last_name=valid_last,
+                language=session.language or 'kz',
+                onboarding_source='web_telegram',
+            )
+            is_existing = False
+
+        # Existing onboarded customer with card & valid name -> straight to card;
+        # new guest or guest missing valid name/card -> open details form (name + birthday + consent).
+        has_completed_profile = bool(
+            is_existing
+            and customer.phone
+            and customer.iiko_card_number
+            and is_valid_name(customer.first_name, required=True)
+        )
+
+        session.telegram_id = tg_user_id
+        session.phone = customer.phone or clean_phone
+        session.tg_first_name = tg_first_name
+        session.tg_last_name = tg_last_name
+        session.customer = customer
+        session.is_existing_customer = is_existing
+        if not session.exchange_code:
+            session.exchange_code = secrets.token_urlsafe(24)
+
+        if has_completed_profile:
+            if not customer.iiko_card_number:
+                customer.iiko_card_number = generate_unique_card_number(org)
+                customer.save(update_fields=['iiko_card_number'])
+            session.status = WebTelegramAuthSession.STATUS_COMPLETED
+        else:
+            session.status = WebTelegramAuthSession.STATUS_NEEDS_DETAILS
+
+        session.save(update_fields=[
+            'telegram_id', 'phone', 'tg_first_name', 'tg_last_name',
+            'customer', 'is_existing_customer', 'exchange_code', 'status', 'updated_at'
+        ])
+
+    if has_completed_profile:
+        try:
+            from apps.loyalty.tasks import sync_customer_to_iiko
+            sync_customer_to_iiko.delay(customer.id, push=False)
+        except Exception as e:
+            logger.warning(f"Could not delay sync_customer_to_iiko after Telegram web login: {e}")
+
+    return session
+
+
+def _build_telegram_session_prefill(session):
+    from apps.loyalty.utils import is_valid_name
+    cust = session.customer
+    first_candidate = (cust.first_name if cust and cust.first_name else session.tg_first_name) or ''
+    last_candidate = (cust.last_name if cust and cust.last_name else session.tg_last_name) or ''
+    return {
+        "phone": session.phone or (cust.phone if cust else ''),
+        "masked_phone": mask_phone_number(session.phone or (cust.phone if cust else '')),
+        "first_name": first_candidate if is_valid_name(first_candidate, required=True) else '',
+        "last_name": last_candidate if is_valid_name(last_candidate, required=False) else '',
+        "birthday": cust.birthday.strftime('%Y-%m-%d') if cust and cust.birthday else '',
+    }
+
+
+class WebOnboardingTelegramInitView(APIView):
+    """
+    Creates a short-lived Telegram deep-link auth session for /join/:slug.
+    """
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request, slug, *args, **kwargs):
+        org = Organization.objects.filter(slug=slug, is_active=True).first()
+        if not org or not org.is_web_onboarding_enabled:
+            return Response({"error": "Страница онбординга недоступна"}, status=status.HTTP_404_NOT_FOUND)
+
+        if not org.is_web_telegram_auth_enabled:
+            return Response(
+                {"error": "Авторизация через Telegram не включена для этого заведения"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        lang = request.data.get('language') or 'kz'
+        if lang not in ('kz', 'ru'):
+            lang = 'kz'
+
+        session_id = secrets.token_urlsafe(24)
+        start_token = secrets.token_hex(12)  # 24 chars -> "webauth_" + 24 = 32 chars (Telegram max 64)
+        ttl_seconds = 600
+        expires_at = timezone.now() + datetime.timedelta(seconds=ttl_seconds)
+
+        WebTelegramAuthSession.objects.create(
+            organization=org,
+            session_id=session_id,
+            start_token=start_token,
+            status=WebTelegramAuthSession.STATUS_PENDING,
+            language=lang,
+            expires_at=expires_at,
+        )
+
+        bot_username = org.tg_bot_username.lstrip('@')
+        deep_link = f"https://t.me/{bot_username}?start=webauth_{start_token}"
+
+        return Response({
+            "session_id": session_id,
+            "deep_link": deep_link,
+            "bot_username": bot_username,
+            "expires_in": ttl_seconds,
+        })
+
+
+class WebOnboardingTelegramStatusView(APIView):
+    """
+    Polled by WebOnboardingView while the user confirms phone/login in Telegram.
+    """
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request, slug, session_id, *args, **kwargs):
+        org = Organization.objects.filter(slug=slug, is_active=True).first()
+        if not org or not org.is_web_onboarding_enabled:
+            return Response({"error": "Страница онбординга недоступна"}, status=status.HTTP_404_NOT_FOUND)
+
+        session = WebTelegramAuthSession.objects.filter(
+            organization=org,
+            session_id=session_id
+        ).select_related('customer').first()
+
+        if not session:
+            return Response({"status": "not_found"}, status=status.HTTP_404_NOT_FOUND)
+
+        if session.is_expired() and session.status in (
+            WebTelegramAuthSession.STATUS_PENDING,
+            WebTelegramAuthSession.STATUS_AWAITING_CONTACT,
+            WebTelegramAuthSession.STATUS_AWAITING_CONFIRM,
+        ):
+            session.status = WebTelegramAuthSession.STATUS_EXPIRED
+            session.save(update_fields=['status', 'updated_at'])
+            return Response({"status": "expired"})
+
+        if session.status in (
+            WebTelegramAuthSession.STATUS_PENDING,
+            WebTelegramAuthSession.STATUS_AWAITING_CONTACT,
+            WebTelegramAuthSession.STATUS_AWAITING_CONFIRM,
+            WebTelegramAuthSession.STATUS_EXPIRED,
+            WebTelegramAuthSession.STATUS_CANCELLED,
+        ):
+            return Response({"status": session.status})
+
+        if session.status == WebTelegramAuthSession.STATUS_NEEDS_DETAILS:
+            return Response({
+                "status": "needs_details",
+                "session_id": session.session_id,
+                "is_existing": session.is_existing_customer,
+                "prefill": _build_telegram_session_prefill(session),
+            })
+
+        if session.status == WebTelegramAuthSession.STATUS_COMPLETED and session.customer:
+            if session.is_consumed:
+                return Response({"status": "expired"})
+
+            from django.db import transaction
+            with transaction.atomic():
+                locked = WebTelegramAuthSession.objects.select_for_update().get(pk=session.pk)
+                if locked.is_consumed:
+                    return Response({"status": "expired"})
+                locked.is_consumed = True
+                locked.save(update_fields=['is_consumed', 'updated_at'])
+
+            trusted_device = create_trusted_device(session.customer, request=request, days=180)
+            return Response({
+                "status": "completed",
+                "is_existing": session.is_existing_customer,
+                "device_token": trusted_device.token,
+                "customer": serialize_onboarding_customer(session.customer, org),
+            })
+
+        return Response({"status": session.status})
+
+
+class WebOnboardingTelegramCompleteView(APIView):
+    """
+    Completes Telegram web onboarding for new guests (or guests missing a valid name):
+    validates name & personal data consent, issues iiko card number, syncs to iiko,
+    and returns a 180-day trusted device_token.
+    """
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request, slug, *args, **kwargs):
+        org = Organization.objects.filter(slug=slug, is_active=True).first()
+        if not org or not org.is_web_onboarding_enabled:
+            return Response({"error": "Страница онбординга недоступна"}, status=status.HTTP_404_NOT_FOUND)
+
+        session_id = str(request.data.get('session_id', '')).strip()
+        if not session_id:
+            return Response({"error": "Идентификатор сессии обязателен"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not request.data.get('consent_accepted'):
+            return Response(
+                {"error": "Для завершения регистрации необходимо согласие на обработку персональных данных"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        session = WebTelegramAuthSession.objects.filter(
+            organization=org,
+            session_id=session_id,
+            status=WebTelegramAuthSession.STATUS_NEEDS_DETAILS,
+            is_consumed=False,
+        ).select_related('customer').first()
+
+        if not session or session.is_expired():
+            return Response(
+                {"error": "Сессия авторизации истекла. Пожалуйста, войдите через Telegram снова."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        first_name = str(request.data.get('first_name', '')).strip()
+        last_name = str(request.data.get('last_name', '')).strip()
+        birthday = request.data.get('birthday') or None
+        lang = request.data.get('language') or session.language or 'kz'
+
+        from apps.loyalty.utils import is_valid_name, generate_unique_card_number
+
+        if not is_valid_name(first_name, required=True):
+            return Response({
+                "error": "Имя не должно содержать цифр, точек, эмодзи или спецсимволов и должно состоять минимум из 2 букв."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if last_name and not is_valid_name(last_name, required=False):
+            return Response({
+                "error": "Фамилия не должна содержать цифр, точек, эмодзи или спецсимволов."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        parsed_birthday = None
+        if birthday:
+            try:
+                datetime.datetime.strptime(str(birthday)[:10], '%Y-%m-%d')
+                parsed_birthday = str(birthday)[:10]
+            except ValueError:
+                parsed_birthday = None
+
+        from django.db import transaction
+        with transaction.atomic():
+            locked = WebTelegramAuthSession.objects.select_for_update().select_related('customer').get(pk=session.pk)
+            if locked.is_consumed or locked.status != WebTelegramAuthSession.STATUS_NEEDS_DETAILS:
+                return Response({"error": "Сессия уже использована"}, status=status.HTTP_400_BAD_REQUEST)
+
+            customer = locked.customer
+            if not customer:
+                customer = Customer.objects.create(
+                    organization=org,
+                    telegram_id=locked.telegram_id,
+                    phone=locked.phone,
+                    first_name=first_name,
+                    last_name=last_name,
+                    birthday=parsed_birthday,
+                    language=lang if lang in ('kz', 'ru') else 'kz',
+                    onboarding_source='web_telegram',
+                    iiko_card_number=generate_unique_card_number(org),
+                )
+            else:
+                customer.first_name = first_name
+                if last_name:
+                    customer.last_name = last_name
+                if parsed_birthday:
+                    customer.birthday = parsed_birthday
+                if lang in ('kz', 'ru'):
+                    customer.language = lang
+                if not customer.iiko_card_number:
+                    customer.iiko_card_number = generate_unique_card_number(org)
+                if not customer.onboarding_source:
+                    customer.onboarding_source = 'web_telegram'
+                customer.save(update_fields=[
+                    'first_name', 'last_name', 'birthday', 'language',
+                    'iiko_card_number', 'onboarding_source', 'updated_at'
+                ])
+
+            locked.customer = customer
+            locked.status = WebTelegramAuthSession.STATUS_COMPLETED
+            locked.is_consumed = True
+            locked.save(update_fields=['customer', 'status', 'is_consumed', 'updated_at'])
+
+        trusted_device = create_trusted_device(customer, request=request, days=180)
+
+        try:
+            from apps.loyalty.tasks import sync_customer_to_iiko
+            sync_customer_to_iiko.delay(customer.id, push=True)
+        except Exception as e:
+            logger.warning(f"Could not delay sync_customer_to_iiko after Telegram web complete: {e}")
+
+        return Response({
+            "status": "success",
+            "is_existing": session.is_existing_customer,
+            "device_token": trusted_device.token,
+            "customer": serialize_onboarding_customer(customer, org),
+        })
+
+
+class WebOnboardingTelegramExchangeView(APIView):
+    """
+    Exchanges a one-time ?tg_auth=<exchange_code> from the Telegram bot's fallback return button
+    for either a needs_details payload (with session_id) or a completed 180-day device_token.
+    """
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request, slug, *args, **kwargs):
+        org = Organization.objects.filter(slug=slug, is_active=True).first()
+        if not org or not org.is_web_onboarding_enabled:
+            return Response({"error": "Страница онбординга недоступна"}, status=status.HTTP_404_NOT_FOUND)
+
+        exchange_code = str(request.data.get('exchange_code', '')).strip()
+        if not exchange_code:
+            return Response({"error": "Код обмена обязателен"}, status=status.HTTP_400_BAD_REQUEST)
+
+        session = WebTelegramAuthSession.objects.filter(
+            organization=org,
+            exchange_code=exchange_code,
+            is_consumed=False,
+        ).select_related('customer').first()
+
+        if not session or session.is_expired():
+            return Response(
+                {"error": "Ссылка устарела или уже использована. Пожалуйста, войдите снова."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if session.status == WebTelegramAuthSession.STATUS_NEEDS_DETAILS:
+            return Response({
+                "status": "needs_details",
+                "session_id": session.session_id,
+                "is_existing": session.is_existing_customer,
+                "prefill": _build_telegram_session_prefill(session),
+            })
+
+        if session.status == WebTelegramAuthSession.STATUS_COMPLETED and session.customer:
+            from django.db import transaction
+            with transaction.atomic():
+                locked = WebTelegramAuthSession.objects.select_for_update().get(pk=session.pk)
+                if locked.is_consumed:
+                    return Response({"error": "Ссылка уже использована"}, status=status.HTTP_400_BAD_REQUEST)
+                locked.is_consumed = True
+                locked.save(update_fields=['is_consumed', 'updated_at'])
+
+            trusted_device = create_trusted_device(session.customer, request=request, days=180)
+            return Response({
+                "status": "completed",
+                "is_existing": session.is_existing_customer,
+                "device_token": trusted_device.token,
+                "customer": serialize_onboarding_customer(session.customer, org),
+            })
+
+        return Response({"status": session.status})
 
 
 class OrganizationIikoWalletsView(APIView):

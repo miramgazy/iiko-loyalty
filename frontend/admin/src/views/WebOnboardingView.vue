@@ -174,6 +174,23 @@
           </div>
 
           <button
+            v-if="hasTelegramAuth"
+            id="btn-fallback-telegram-nowhatsapp"
+            type="button"
+            @click="startTelegramAuth"
+            :disabled="initializingTg"
+            class="w-full py-3.5 px-4 rounded-xl text-xs font-semibold text-white bg-[#2AABEE] hover:bg-[#229ED9] shadow-xl shadow-sky-500/20 transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50"
+          >
+            <span v-if="initializingTg" class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
+            <template v-else>
+              <svg class="w-4 h-4 fill-current" viewBox="0 0 24 24">
+                <path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221l-1.97 9.28c-.145.658-.537.818-1.084.508l-3-2.21-1.446 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.121l-6.871 4.326-2.962-.924c-.643-.204-.657-.643.136-.953l11.57-4.458c.538-.196 1.006.128.832.943z"/>
+              </svg>
+              <span>{{ lang === 'kz' ? 'Telegram арқылы тіркелу' : 'Войти через Telegram' }}</span>
+            </template>
+          </button>
+
+          <button
             id="btn-change-phone-nowhatsapp"
             type="button"
             @click="changePhoneAfterNoWhatsapp"
@@ -182,6 +199,220 @@
           >
             ← {{ lang === 'kz' ? 'Басқа телефон нөмірін енгізу' : 'Указать другой номер телефона' }}
           </button>
+        </div>
+
+        <!-- STEP 0: Method Selection (Telegram & WhatsApp) -->
+        <div
+          v-else-if="step === 'method'"
+          class="bg-slate-900/70 border border-slate-800 rounded-3xl p-5 backdrop-blur-xl shadow-xl space-y-4 animate-fade-in"
+        >
+          <div class="space-y-1 text-center">
+            <h2 class="text-base font-bold text-white">
+              {{ lang === 'kz' ? 'Кіру немесе тіркелу' : 'Вход или регистрация' }}
+            </h2>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              {{ hasBothMethods
+                ? (lang === 'kz' ? 'Лоялдық картасын алу үшін ыңғайлы тәсілді таңдаңыз' : 'Выберите удобный способ для получения карты лояльности')
+                : (lang === 'kz' ? 'Нөміріңізді Telegram арқылы жылдам растаңыз' : 'Быстро подтвердите номер телефона через Telegram')
+              }}
+            </p>
+          </div>
+
+          <div v-if="errorMessage" class="p-3 bg-rose-950/50 border border-rose-800/60 rounded-xl text-xs text-rose-300 leading-tight">
+            {{ errorMessage }}
+          </div>
+
+          <div class="space-y-3 pt-1">
+            <!-- Telegram Auth Button -->
+            <button
+              v-if="hasTelegramAuth"
+              id="btn-choose-telegram"
+              type="button"
+              @click="startTelegramAuth"
+              :disabled="initializingTg"
+              class="w-full py-3.5 px-4 rounded-2xl bg-[#2AABEE] hover:bg-[#229ED9] active:scale-[0.99] text-white shadow-xl shadow-sky-500/20 transition-all duration-200 flex items-center justify-between gap-3 cursor-pointer disabled:opacity-60"
+            >
+              <div class="flex items-center gap-3 text-left">
+                <div class="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center flex-shrink-0">
+                  <span v-if="initializingTg" class="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin"></span>
+                  <svg v-else class="w-5 h-5 fill-current" viewBox="0 0 24 24">
+                    <path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221l-1.97 9.28c-.145.658-.537.818-1.084.508l-3-2.21-1.446 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.121l-6.871 4.326-2.962-.924c-.643-.204-.657-.643.136-.953l11.57-4.458c.538-.196 1.006.128.832.943z"/>
+                  </svg>
+                </div>
+                <div>
+                  <div class="text-sm font-bold leading-tight">
+                    {{ lang === 'kz' ? 'Telegram арқылы кіру' : 'Войти через Telegram' }}
+                  </div>
+                  <div class="text-[11px] text-white/85 mt-0.5">
+                    {{ lang === 'kz' ? 'SMS және кодсыз — 1 батырмамен' : 'Без SMS и кодов — в 1 клик' }}
+                  </div>
+                </div>
+              </div>
+              <span class="text-white/90 text-base font-bold pr-1">→</span>
+            </button>
+
+            <!-- WhatsApp Auth Button -->
+            <button
+              v-if="hasWhatsappAuth"
+              id="btn-choose-whatsapp"
+              type="button"
+              @click="selectWhatsappAuth"
+              class="w-full py-3.5 px-4 rounded-2xl bg-emerald-600/90 hover:bg-emerald-500 active:scale-[0.99] text-white shadow-xl shadow-emerald-600/20 border border-emerald-400/20 transition-all duration-200 flex items-center justify-between gap-3 cursor-pointer"
+            >
+              <div class="flex items-center gap-3 text-left">
+                <div class="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center flex-shrink-0 text-lg">
+                  💬
+                </div>
+                <div>
+                  <div class="text-sm font-bold leading-tight">
+                    {{ lang === 'kz' ? 'WhatsApp арқылы кіру' : 'Войти через WhatsApp' }}
+                  </div>
+                  <div class="text-[11px] text-white/85 mt-0.5">
+                    {{ lang === 'kz' ? 'WhatsApp-қа келетін код арқылы' : 'По коду подтверждения в WhatsApp' }}
+                  </div>
+                </div>
+              </div>
+              <span class="text-white/90 text-base font-bold pr-1">→</span>
+            </button>
+          </div>
+
+          <div class="pt-1 text-center">
+            <a
+              href="/privacy"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-[11px] text-slate-400 hover:text-slate-200 underline decoration-slate-600 transition-colors"
+            >
+              {{ lang === 'kz' ? 'Құпиялылық саясаты' : 'Политика конфиденциальности' }}
+            </a>
+          </div>
+        </div>
+
+        <!-- STEP 1-TG: Waiting for Telegram confirmation (Reference UX) -->
+        <div
+          v-else-if="step === 'telegram_wait'"
+          class="bg-slate-900/75 border border-slate-800 rounded-3xl p-5 backdrop-blur-xl shadow-xl space-y-4 animate-fade-in"
+        >
+          <div class="space-y-1.5">
+            <h2 class="text-lg font-bold text-white tracking-tight">
+              {{ lang === 'kz' ? 'Telegram-да кіруді растаңыз' : 'Подтвердите вход в Telegram' }}
+            </h2>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              {{ lang === 'kz'
+                ? `Нөмір ${info?.organization_name || ''} ботындағы чатта расталады — SMS-код қажет емес.`
+                : `Номер подтверждается в чате с ботом ${info?.organization_name || ''} — код из SMS не нужен.`
+              }}
+            </p>
+          </div>
+
+          <!-- 3-Step Guide Card -->
+          <div class="bg-slate-950/75 border border-slate-800 rounded-2xl p-4 space-y-3">
+            <div class="flex items-start gap-3">
+              <span class="w-5 h-5 rounded-full bg-sky-500/20 text-sky-400 text-[11px] font-bold flex items-center justify-center flex-shrink-0 mt-0.5">1</span>
+              <p class="text-xs text-slate-200 leading-snug">
+                {{ lang === 'kz' ? `${info?.organization_name || ''} ботымен чатты ашыңыз` : `Откройте чат с ботом ${info?.organization_name || ''}` }}
+              </p>
+            </div>
+            <div class="flex items-start gap-3">
+              <span class="w-5 h-5 rounded-full bg-sky-500/20 text-sky-400 text-[11px] font-bold flex items-center justify-center flex-shrink-0 mt-0.5">2</span>
+              <p class="text-xs text-slate-200 leading-snug">
+                <template v-if="tgStatus === 'awaiting_confirm'">
+                  {{ lang === 'kz' ? 'Чатта «✅ Кіру» батырмасын басыңыз' : 'Нажмите «✅ Войти» в чате с ботом' }}
+                </template>
+                <template v-else>
+                  {{ lang === 'kz' ? '«📱 Нөмірмен бөлісу» батырмасын басыңыз' : 'Нажмите «📱 Поделиться номером»' }}
+                </template>
+              </p>
+            </div>
+            <div class="flex items-start gap-3">
+              <span class="w-5 h-5 rounded-full bg-sky-500/20 text-sky-400 text-[11px] font-bold flex items-center justify-center flex-shrink-0 mt-0.5">3</span>
+              <p class="text-xs text-slate-200 leading-snug">
+                {{ lang === 'kz' ? 'Осында оралыңыз — кіру автоматты түрде аяқталады' : 'Вернитесь сюда — вход завершится сам' }}
+              </p>
+            </div>
+
+            <!-- Live waiting indicator -->
+            <div class="pt-2 border-t border-slate-800/80 flex items-center gap-2 text-xs">
+              <template v-if="tgStatus === 'expired'">
+                <span class="w-2 h-2 rounded-full bg-amber-400 flex-shrink-0"></span>
+                <span class="text-amber-300 font-medium">
+                  {{ lang === 'kz' ? 'Күту уақыты аяқталды. Қайта бастап көріңіз.' : 'Время ожидания истекло. Попробуйте снова.' }}
+                </span>
+              </template>
+              <template v-else>
+                <span class="w-2 h-2 rounded-full bg-sky-400 animate-pulse flex-shrink-0"></span>
+                <span class="text-slate-400">
+                  {{ tgStatus === 'awaiting_contact'
+                    ? (lang === 'kz' ? 'Ботта нөміріңізбен бөлісуіңізді күтудеміз...' : 'Ждём, пока вы поделитесь номером в боте...')
+                    : tgStatus === 'awaiting_confirm'
+                      ? (lang === 'kz' ? 'Ботта «Кіру» батырмасын басуыңызды күтудеміз...' : 'Ждём нажатия «Войти» в Telegram...')
+                      : (lang === 'kz' ? 'Растауды күтудеміз...' : 'Ждём подтверждение...')
+                  }}
+                </span>
+              </template>
+            </div>
+          </div>
+
+          <!-- Desktop QR Code for scanning with phone -->
+          <div v-if="deviceOS === 'other' && tgDeepLinkQr && tgStatus !== 'expired'" class="flex flex-col items-center gap-2 py-1">
+            <div class="bg-white p-2.5 rounded-2xl shadow-lg">
+              <img :src="tgDeepLinkQr" alt="Telegram QR" class="w-36 h-36 object-contain" />
+            </div>
+            <p class="text-[11px] text-slate-400 text-center">
+              {{ lang === 'kz' ? 'Немесе телефон камерасымен QR-кодты сканерлеңіз' : 'Или отсканируйте QR-код камерой смартфона' }}
+            </p>
+          </div>
+
+          <div v-if="errorMessage" class="p-3 bg-rose-950/50 border border-rose-800/60 rounded-xl text-xs text-rose-300 leading-tight">
+            {{ errorMessage }}
+          </div>
+
+          <!-- Open Telegram Again / Restart Button -->
+          <div class="space-y-2.5 pt-1">
+            <button
+              v-if="tgStatus === 'expired'"
+              type="button"
+              @click="startTelegramAuth"
+              :disabled="initializingTg"
+              class="w-full py-3.5 px-4 rounded-2xl bg-[#2AABEE] hover:bg-[#229ED9] text-white text-sm font-semibold shadow-xl shadow-sky-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+            >
+              <span>↺</span>
+              <span>{{ lang === 'kz' ? 'Telegram-ды қайта бастау' : 'Попробовать снова' }}</span>
+            </button>
+            <a
+              v-else-if="tgDeepLink"
+              id="btn-open-telegram-again"
+              :href="tgDeepLink"
+              :target="deviceOS === 'other' ? '_blank' : '_self'"
+              rel="noopener noreferrer"
+              class="w-full py-3.5 px-4 rounded-2xl bg-[#2AABEE] hover:bg-[#229ED9] active:scale-[0.99] text-white text-sm font-semibold shadow-xl shadow-sky-500/20 flex items-center justify-center gap-2 transition-all"
+            >
+              <svg class="w-4 h-4 fill-current" viewBox="0 0 24 24">
+                <path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221l-1.97 9.28c-.145.658-.537.818-1.084.508l-3-2.21-1.446 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.121l-6.871 4.326-2.962-.924c-.643-.204-.657-.643.136-.953l11.57-4.458c.538-.196 1.006.128.832.943z"/>
+              </svg>
+              <span>{{ lang === 'kz' ? 'Telegram-ды тағы ашу' : 'Открыть Telegram ещё раз' }}</span>
+            </a>
+
+            <button
+              id="btn-cancel-telegram-auth"
+              type="button"
+              @click="cancelTelegramAuth"
+              class="w-full py-2.5 text-xs font-semibold text-rose-400 hover:text-rose-300 transition-colors cursor-pointer"
+            >
+              {{ lang === 'kz' ? 'Бас тарту' : 'Отмена' }}
+            </button>
+
+            <div class="text-center pt-1">
+              <a
+                href="/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-[11px] text-slate-500 hover:text-slate-300 underline decoration-slate-700 transition-colors"
+              >
+                {{ lang === 'kz' ? 'Құпиялылық саясаты' : 'Политика конфиденциальности' }}
+              </a>
+            </div>
+          </div>
         </div>
 
         <!-- STEP 1: Phone input -->
@@ -247,13 +478,23 @@
                 {{ lang === 'kz' ? 'Жалғастыру' : 'Продолжить' }} →
               </span>
             </button>
+
+            <button
+              v-if="hasTelegramAuth"
+              id="btn-phone-back-method"
+              type="button"
+              @click="backToMethodSelection"
+              class="w-full py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-400 hover:text-white bg-slate-800/50 hover:bg-slate-800 border border-slate-700/70 transition-all cursor-pointer"
+            >
+              ← {{ lang === 'kz' ? 'Басқа тәсілді таңдау (Telegram)' : 'Выбрать другой способ (Telegram)' }}
+            </button>
           </form>
         </div>
 
-        <!-- STEP 2: Name & Details input (for NEW guests) -->
+        <!-- STEP 2: Name, Birthday & Personal Data Consent (for NEW guests: WhatsApp or Telegram) -->
         <div
           v-else-if="step === 'details'"
-          class="bg-slate-900/70 border border-slate-800 rounded-3xl p-5 backdrop-blur-xl shadow-xl space-y-4"
+          class="bg-slate-900/70 border border-slate-800 rounded-3xl p-5 backdrop-blur-xl shadow-xl space-y-4 animate-fade-in"
         >
           <div class="space-y-1">
             <h2 class="text-sm font-bold text-white flex items-center gap-2">
@@ -263,6 +504,22 @@
             <p class="text-xs text-slate-400 leading-relaxed">
               {{ lang === 'kz' ? 'Картада көрсетілетін атыңыз бен туған күніңізді енгізіңіз' : 'Укажите имя для карты лояльности и дату рождения для праздничных бонусов' }}
             </p>
+          </div>
+
+          <!-- Confirmed Telegram phone badge -->
+          <div
+            v-if="authMethod === 'telegram' && tgVerifiedPhone"
+            class="p-3 bg-sky-950/40 border border-sky-500/30 rounded-2xl flex items-center gap-2.5"
+          >
+            <div class="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 flex items-center justify-center text-xs font-bold flex-shrink-0">
+              ✓
+            </div>
+            <div class="text-[11px] leading-tight">
+              <span class="font-mono font-semibold text-white">{{ tgVerifiedPhone }}</span>
+              <span class="text-sky-300/90 block">
+                {{ lang === 'kz' ? 'Нөмір Telegram арқылы расталды' : 'Номер подтверждён через Telegram' }}
+              </span>
+            </div>
           </div>
 
           <form @submit.prevent="handleDetailsSubmit" class="space-y-3.5">
@@ -305,6 +562,43 @@
               />
             </div>
 
+            <!-- Mandatory Personal Data Consent Checkbox (Both WhatsApp & Telegram) -->
+            <label
+              for="checkbox-personal-data-consent"
+              class="flex items-start gap-3 p-3 rounded-xl bg-slate-950/70 border border-slate-800 hover:border-slate-700 cursor-pointer transition-colors"
+            >
+              <input
+                id="checkbox-personal-data-consent"
+                v-model="consentAccepted"
+                type="checkbox"
+                class="mt-0.5 w-4 h-4 rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-indigo-500/30 cursor-pointer flex-shrink-0"
+              />
+              <span class="text-[11px] text-slate-300 leading-relaxed select-none">
+                <template v-if="lang === 'kz'">
+                  Мен
+                  <a
+                    href="/privacy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @click.stop
+                    class="text-indigo-400 hover:text-indigo-300 underline"
+                  >Құпиялылық саясатына</a>
+                  сәйкес дербес деректерді жинауға және өңдеуге келісім беремін <span class="text-rose-400">*</span>
+                </template>
+                <template v-else>
+                  Я даю согласие на сбор и обработку персональных данных в соответствии с
+                  <a
+                    href="/privacy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @click.stop
+                    class="text-indigo-400 hover:text-indigo-300 underline"
+                  >Политикой конфиденциальности</a>
+                  <span class="text-rose-400">*</span>
+                </template>
+              </span>
+            </label>
+
             <div v-if="errorMessage" class="p-3 bg-rose-950/50 border border-rose-800/60 rounded-xl text-xs text-rose-300 leading-tight">
               {{ errorMessage }}
             </div>
@@ -312,7 +606,7 @@
             <div class="flex gap-2 pt-2">
               <button
                 type="button"
-                @click="step = 'phone'"
+                @click="handleDetailsBack"
                 class="py-3 px-4 rounded-xl text-xs font-semibold text-slate-400 hover:text-white bg-slate-800/60 hover:bg-slate-800 border border-slate-700 transition-all cursor-pointer"
               >
                 ← {{ lang === 'kz' ? 'Артқа' : 'Назад' }}
@@ -321,11 +615,14 @@
               <button
                 id="btn-details-submit"
                 type="submit"
-                :disabled="sendingOtp || !firstName.trim()"
-                class="flex-1 py-3 px-4 rounded-xl text-xs font-semibold text-white shadow-xl transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                :disabled="sendingOtp || completingTg || !firstName.trim() || !consentAccepted"
+                class="flex-1 py-3 px-4 rounded-xl text-xs font-semibold text-white shadow-xl transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 :style="{ backgroundColor: accentColor }"
               >
-                <span v-if="sendingOtp" class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
+                <span v-if="sendingOtp || completingTg" class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
+                <span v-else-if="authMethod === 'telegram'">
+                  ✓ {{ lang === 'kz' ? 'Тіркелуді аяқтау' : 'Завершить и выпустить карту' }}
+                </span>
                 <span v-else>
                   {{ lang === 'kz' ? 'WhatsApp-қа код жіберу' : 'Получить код в WhatsApp' }} →
                 </span>
@@ -874,18 +1171,20 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
 import QRCode from 'qrcode'
 
 const route = useRoute()
+const router = useRouter()
 const slug = computed(() => route.params.slug)
 
 // Language state: Kazakh (KZ) default
 const lang = ref('kz')
 
-// Step flow: 'phone' -> 'details' -> 'otp' -> 'success'
-const step = ref('phone')
+// Step flow: 'method' | 'telegram_wait' | 'phone' | 'details' | 'otp' | 'success'
+const step = ref('method')
+const authMethod = ref('whatsapp') // 'whatsapp' | 'telegram'
 
 const loading = ref(true)
 const info = ref(null)
@@ -898,6 +1197,7 @@ const firstName = ref('')
 const lastName = ref('')
 const birthday = ref('')
 const otpCode = ref('')
+const consentAccepted = ref(false)
 
 // Async states
 const checkingPhone = ref(false)
@@ -905,6 +1205,28 @@ const sendingOtp = ref(false)
 const verifyingOtp = ref(false)
 const loadingWallet = ref(false)
 const walletMessage = ref('')
+
+// Telegram Web Auth states
+const initializingTg = ref(false)
+const completingTg = ref(false)
+const tgSessionId = ref('')
+const tgDeepLink = ref('')
+const tgDeepLinkQr = ref('')
+const tgStatus = ref('pending')
+const tgVerifiedPhone = ref('')
+let tgPollInterval = null
+
+const hasWhatsappAuth = computed(() => Boolean(info.value?.is_whatsapp_auth_enabled))
+const hasTelegramAuth = computed(() => Boolean(info.value?.is_telegram_auth_enabled))
+const hasBothMethods = computed(() => hasWhatsappAuth.value && hasTelegramAuth.value)
+
+function resolveInitialStep() {
+  if (hasTelegramAuth.value) {
+    return 'method'
+  }
+  authMethod.value = 'whatsapp'
+  return 'phone'
+}
 
 // Customer result
 const isExistingCustomer = ref(false)
@@ -1098,6 +1420,33 @@ function changePhoneAfterNoWhatsapp() {
 
 // Trusted Device Storage & Helpers (180 days)
 const storageKey = computed(() => `loyalty_device_token_${slug.value}`)
+const tgSessionStorageKey = computed(() => `loyalty_tg_auth_session_${slug.value}`)
+
+function getStoredTgSession() {
+  try {
+    const raw = sessionStorage.getItem(tgSessionStorageKey.value)
+    return raw ? JSON.parse(raw) : null
+  } catch (e) {
+    return null
+  }
+}
+
+function setStoredTgSession(payload) {
+  try {
+    if (payload) {
+      sessionStorage.setItem(tgSessionStorageKey.value, JSON.stringify(payload))
+    } else {
+      sessionStorage.removeItem(tgSessionStorageKey.value)
+    }
+  } catch (e) {}
+}
+
+function stopTgPolling() {
+  if (tgPollInterval) {
+    clearInterval(tgPollInterval)
+    tgPollInterval = null
+  }
+}
 
 function getStoredDeviceToken() {
   try {
@@ -1118,14 +1467,52 @@ function setStoredDeviceToken(tok) {
 }
 
 function handleLogoutDevice() {
+  stopTgPolling()
+  setStoredTgSession(null)
   setStoredDeviceToken('')
   customerData.value = null
   isExistingCustomer.value = false
   isUntrustedExistingLogin.value = false
   phoneInput.value = ''
+  firstName.value = ''
+  lastName.value = ''
+  birthday.value = ''
   otpCode.value = ''
+  consentAccepted.value = false
+  tgSessionId.value = ''
+  tgDeepLink.value = ''
+  tgDeepLinkQr.value = ''
+  tgVerifiedPhone.value = ''
+  tgStatus.value = 'pending'
   errorMessage.value = ''
+  noWhatsappError.value = false
+  step.value = resolveInitialStep()
+}
+
+function selectWhatsappAuth() {
+  stopTgPolling()
+  setStoredTgSession(null)
+  authMethod.value = 'whatsapp'
+  errorMessage.value = ''
+  noWhatsappError.value = false
   step.value = 'phone'
+}
+
+function backToMethodSelection() {
+  stopTgPolling()
+  setStoredTgSession(null)
+  errorMessage.value = ''
+  noWhatsappError.value = false
+  step.value = resolveInitialStep()
+}
+
+function handleDetailsBack() {
+  errorMessage.value = ''
+  if (authMethod.value === 'telegram') {
+    cancelTelegramAuth()
+  } else {
+    step.value = 'phone'
+  }
 }
 
 function handleOtpBack() {
@@ -1138,6 +1525,156 @@ function handleOtpBack() {
   }
 }
 
+async function generateTgDeepLinkQr(link) {
+  if (!link) {
+    tgDeepLinkQr.value = ''
+    return
+  }
+  try {
+    tgDeepLinkQr.value = await QRCode.toDataURL(link, {
+      width: 280,
+      margin: 1,
+      color: { dark: '#0f172a', light: '#ffffff' },
+      errorCorrectionLevel: 'M',
+    })
+  } catch (err) {
+    tgDeepLinkQr.value = ''
+  }
+}
+
+function applyTelegramSessionResult(data) {
+  if (!data) return false
+
+  if (data.status === 'completed' && data.customer) {
+    stopTgPolling()
+    setStoredTgSession(null)
+    if (data.device_token) {
+      setStoredDeviceToken(data.device_token)
+    }
+    customerData.value = data.customer
+    isExistingCustomer.value = Boolean(data.is_existing)
+    isUntrustedExistingLogin.value = false
+    step.value = 'success'
+    return true
+  }
+
+  if (data.status === 'needs_details') {
+    stopTgPolling()
+    authMethod.value = 'telegram'
+    if (data.session_id) {
+      tgSessionId.value = data.session_id
+    }
+    isExistingCustomer.value = Boolean(data.is_existing)
+    const prefill = data.prefill || {}
+    tgVerifiedPhone.value = prefill.phone || ''
+    firstName.value = prefill.first_name || ''
+    lastName.value = prefill.last_name || ''
+    birthday.value = prefill.birthday || ''
+    consentAccepted.value = false
+    errorMessage.value = ''
+    setStoredTgSession({
+      session_id: tgSessionId.value,
+      deep_link: tgDeepLink.value,
+    })
+    step.value = 'details'
+    return true
+  }
+
+  if (data.status === 'expired' || data.status === 'cancelled' || data.status === 'not_found') {
+    stopTgPolling()
+    setStoredTgSession(null)
+    tgStatus.value = 'expired'
+    return true
+  }
+
+  if (data.status) {
+    tgStatus.value = data.status
+  }
+  return false
+}
+
+async function pollTelegramStatusOnce() {
+  if (!tgSessionId.value) return false
+  try {
+    const res = await axios.get(`/api/loyalty/public/onboarding/${slug.value}/telegram/status/${tgSessionId.value}/`)
+    return applyTelegramSessionResult(res.data)
+  } catch (e) {
+    if (e.response?.status === 404) {
+      stopTgPolling()
+      setStoredTgSession(null)
+      tgStatus.value = 'expired'
+    }
+    return false
+  }
+}
+
+function startTgPolling() {
+  stopTgPolling()
+  tgPollInterval = setInterval(() => {
+    if (step.value === 'telegram_wait' && tgSessionId.value) {
+      pollTelegramStatusOnce()
+    } else {
+      stopTgPolling()
+    }
+  }, 1800)
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible' && step.value === 'telegram_wait' && tgSessionId.value) {
+    pollTelegramStatusOnce()
+  }
+}
+
+async function startTelegramAuth() {
+  errorMessage.value = ''
+  noWhatsappError.value = false
+  initializingTg.value = true
+  try {
+    const res = await axios.post(`/api/loyalty/public/onboarding/${slug.value}/telegram/init/`, {
+      language: lang.value
+    })
+    authMethod.value = 'telegram'
+    tgSessionId.value = res.data.session_id
+    tgDeepLink.value = res.data.deep_link
+    tgStatus.value = 'pending'
+    setStoredTgSession({
+      session_id: res.data.session_id,
+      deep_link: res.data.deep_link,
+    })
+
+    if (deviceOS.value === 'other') {
+      await generateTgDeepLinkQr(res.data.deep_link)
+    }
+
+    step.value = 'telegram_wait'
+    startTgPolling()
+
+    if (res.data.deep_link) {
+      if (deviceOS.value === 'other') {
+        window.open(res.data.deep_link, '_blank', 'noopener,noreferrer')
+      } else {
+        window.location.href = res.data.deep_link
+      }
+    }
+  } catch (e) {
+    errorMessage.value = e.response?.data?.error || (lang.value === 'kz' ? 'Telegram арқылы кіруді бастау мүмкін болмады' : 'Не удалось запустить вход через Telegram')
+  } finally {
+    initializingTg.value = false
+  }
+}
+
+function cancelTelegramAuth() {
+  stopTgPolling()
+  setStoredTgSession(null)
+  tgSessionId.value = ''
+  tgDeepLink.value = ''
+  tgDeepLinkQr.value = ''
+  tgVerifiedPhone.value = ''
+  tgStatus.value = 'pending'
+  errorMessage.value = ''
+  step.value = resolveInitialStep()
+}
+
 async function loadInfo() {
   loading.value = true
   errorMessage.value = ''
@@ -1145,9 +1682,29 @@ async function loadInfo() {
     const res = await axios.get(`/api/loyalty/public/onboarding/${slug.value}/info/`)
     info.value = res.data
 
-    // Check trusted device session for instant zero-click return
+    if (!info.value?.is_web_onboarding_enabled) {
+      return
+    }
+
+    // 1. Handle fallback return link from Telegram bot (?tg_auth=<exchange_code>)
+    const tgAuthCode = typeof route.query.tg_auth === 'string' ? route.query.tg_auth.trim() : ''
+    if (tgAuthCode) {
+      router.replace({ query: { ...route.query, tg_auth: undefined } }).catch(() => {})
+      try {
+        const exchangeRes = await axios.post(`/api/loyalty/public/onboarding/${slug.value}/telegram/exchange/`, {
+          exchange_code: tgAuthCode
+        })
+        if (applyTelegramSessionResult(exchangeRes.data)) {
+          return
+        }
+      } catch (e) {
+        errorMessage.value = e.response?.data?.error || (lang.value === 'kz' ? 'Сілтеме мерзімі аяқталды. Қайта кіріп көріңіз.' : 'Ссылка устарела. Пожалуйста, войдите снова.')
+      }
+    }
+
+    // 2. Check trusted device session for instant zero-click return
     const storedToken = getStoredDeviceToken()
-    if (storedToken && info.value?.is_web_onboarding_enabled) {
+    if (storedToken) {
       try {
         const sessionRes = await axios.post(`/api/loyalty/public/onboarding/${slug.value}/session/`, {
           device_token: storedToken
@@ -1156,6 +1713,7 @@ async function loadInfo() {
           customerData.value = sessionRes.data.customer
           isExistingCustomer.value = true
           step.value = 'success'
+          return
         } else {
           setStoredDeviceToken('')
         }
@@ -1163,6 +1721,29 @@ async function loadInfo() {
         setStoredDeviceToken('')
       }
     }
+
+    // 3. Recover pending Telegram auth session if mobile browser reloaded the tab
+    const savedTg = getStoredTgSession()
+    if (savedTg?.session_id && hasTelegramAuth.value) {
+      tgSessionId.value = savedTg.session_id
+      tgDeepLink.value = savedTg.deep_link || ''
+      const handled = await pollTelegramStatusOnce()
+      if (handled && (step.value === 'success' || step.value === 'details')) {
+        return
+      }
+      if (!handled && ['pending', 'awaiting_contact', 'awaiting_confirm'].includes(tgStatus.value)) {
+        authMethod.value = 'telegram'
+        if (deviceOS.value === 'other' && tgDeepLink.value) {
+          await generateTgDeepLinkQr(tgDeepLink.value)
+        }
+        step.value = 'telegram_wait'
+        startTgPolling()
+        return
+      }
+    }
+
+    // 4. Default entry screen (2 buttons when Telegram is active, or direct phone when WhatsApp-only)
+    step.value = resolveInitialStep()
   } catch (e) {
     errorMessage.value = e.response?.data?.error || 'Заведение не найдено'
   } finally {
@@ -1222,9 +1803,11 @@ async function handlePhoneSubmit() {
         await sendOtpForPhone(fullPhone)
       }
     } else {
-      // New customer: ask for Name & details first
+      // New customer: ask for Name, details & consent first
+      authMethod.value = 'whatsapp'
       isExistingCustomer.value = false
       isUntrustedExistingLogin.value = false
+      consentAccepted.value = false
       step.value = 'details'
     }
   } catch (e) {
@@ -1234,12 +1817,46 @@ async function handlePhoneSubmit() {
   }
 }
 
-// 2. Submit Details & Send OTP
+// 2. Submit Details (Telegram complete OR WhatsApp Send OTP)
 async function handleDetailsSubmit() {
   errorMessage.value = ''
   noWhatsappError.value = false
   if (!firstName.value.trim() || firstName.value.trim().length < 2) {
     errorMessage.value = lang.value === 'kz' ? 'Атыңызды дұрыс енгізіңіз (кемінде 2 әріп)' : 'Введите настоящее имя (не менее 2 букв)'
+    return
+  }
+  if (!consentAccepted.value) {
+    errorMessage.value = lang.value === 'kz'
+      ? 'Жалғастыру үшін дербес деректерді өңдеуге келісім беріңіз'
+      : 'Для продолжения необходимо согласие на обработку персональных данных'
+    return
+  }
+
+  if (authMethod.value === 'telegram') {
+    completingTg.value = true
+    try {
+      const res = await axios.post(`/api/loyalty/public/onboarding/${slug.value}/telegram/complete/`, {
+        session_id: tgSessionId.value,
+        first_name: firstName.value.trim(),
+        last_name: lastName.value.trim(),
+        birthday: birthday.value || null,
+        language: lang.value,
+        consent_accepted: true,
+      })
+
+      setStoredTgSession(null)
+      if (res.data.device_token) {
+        setStoredDeviceToken(res.data.device_token)
+      }
+      customerData.value = res.data.customer
+      isExistingCustomer.value = Boolean(res.data.is_existing)
+      isUntrustedExistingLogin.value = false
+      step.value = 'success'
+    } catch (e) {
+      errorMessage.value = e.response?.data?.error || (lang.value === 'kz' ? 'Тіркелуді аяқтау мүмкін болмады' : 'Не удалось завершить регистрацию')
+    } finally {
+      completingTg.value = false
+    }
     return
   }
 
@@ -1280,7 +1897,8 @@ async function handleVerifyOtp() {
       first_name: firstName.value.trim(),
       last_name: lastName.value.trim(),
       birthday: birthday.value || null,
-      language: lang.value
+      language: lang.value,
+      consent_accepted: isUntrustedExistingLogin.value ? true : consentAccepted.value
     })
 
     if (res.data.device_token) {
@@ -1348,10 +1966,13 @@ async function handleAddWallet(walletType) {
 
 onMounted(() => {
   loadInfo()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
 onUnmounted(() => {
   clearInterval(timerInterval)
+  stopTgPolling()
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
 

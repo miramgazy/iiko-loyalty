@@ -1469,11 +1469,11 @@
                 </span>
               </div>
               <p class="text-slate-400 text-sm mt-1">
-                Публичная мобильная веб-страница регистрации гостей без Telegram с выпуском карт в Apple Wallet и Google Wallet
+                Публичная мобильная веб-страница регистрации гостей через Telegram или WhatsApp с выпуском карт в Apple Wallet и Google Wallet
               </p>
             </div>
             
-            <!-- Toggle with WABA check -->
+            <!-- Toggle with Auth Channels check -->
             <label class="relative inline-flex items-center cursor-pointer">
               <input
                 id="toggle-web-onboarding"
@@ -1489,19 +1489,25 @@
             </label>
           </div>
 
-          <!-- WABA Warning Banner (if not configured) -->
-          <div v-if="!isWabaConfigured" class="bg-amber-950/40 border border-amber-600/60 rounded-2xl p-5 flex items-start gap-4 shadow-lg shadow-amber-950/20">
+          <!-- Auth Channels Warning Banner (if neither WABA nor Telegram bot is configured) -->
+          <div v-if="!hasAnyOnboardingAuthChannel" class="bg-amber-950/40 border border-amber-600/60 rounded-2xl p-5 flex items-start gap-4 shadow-lg shadow-amber-950/20">
             <div class="w-10 h-10 rounded-xl bg-amber-500/20 flex items-center justify-center text-amber-400 text-xl shrink-0">
               ⚠️
             </div>
             <div class="flex-1 space-y-1.5">
-              <h4 class="text-white font-semibold text-sm">Интеграция с WhatsApp (WABA) не настроена!</h4>
+              <h4 class="text-white font-semibold text-sm">Не настроен ни один канал авторизации!</h4>
               <p class="text-amber-200/90 text-xs leading-relaxed">
-                Для работы страницы онбординга обязательно требуется настроенный и включенный WhatsApp Business API (WABA).
-                Система отправляет проверочные коды регистрации гостям через WhatsApp.
-                Пока WABA не настроена, тумблер страницы онбординга не может быть включен.
+                Для работы страницы онбординга настройте хотя бы один способ подтверждения номера:
+                <b>Telegram-бот</b> (токен + username) или <b>WhatsApp Business API (WABA)</b>.
               </p>
-              <div class="pt-2">
+              <div class="pt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  @click="activeTab = 'general'"
+                  class="inline-flex items-center gap-2 px-3.5 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-semibold shadow-md transition-all cursor-pointer"
+                >
+                  <span>✈️</span> Настроить Telegram-бота →
+                </button>
                 <button
                   type="button"
                   @click="activeTab = 'waba'"
@@ -1519,7 +1525,10 @@
               <span class="text-emerald-400 text-xl">✓</span>
               <div>
                 <p class="text-white text-sm font-medium">Страница онбординга активна и готова принимать гостей</p>
-                <p class="text-emerald-300/80 text-xs mt-0.5">WABA настроена для отправки OTP-кодов</p>
+                <p class="text-emerald-300/80 text-xs mt-0.5">
+                  Активные каналы:
+                  <span v-if="isTgBotConfigured && onboardingAllowTelegram">Telegram</span><span v-if="isTgBotConfigured && onboardingAllowTelegram && isWabaConfigured && onboardingAllowWhatsapp"> и </span><span v-if="isWabaConfigured && onboardingAllowWhatsapp">WhatsApp (WABA)</span>
+                </p>
               </div>
             </div>
             <a
@@ -1529,6 +1538,57 @@
             >
               <span>↗</span> Открыть страницу
             </a>
+          </div>
+
+          <!-- Auth Channels Toggles -->
+          <div class="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+            <div>
+              <h3 class="text-sm font-semibold text-white">Способы авторизации гостей на веб-странице</h3>
+              <p class="text-xs text-slate-400 mt-0.5">Если включены оба способа, гость выбирает удобный вариант — Telegram или WhatsApp</p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+                <div class="pr-3">
+                  <div class="text-xs font-semibold text-white flex items-center gap-1.5">
+                    <span class="text-sky-400">✈️</span> Telegram (через бота)
+                  </div>
+                  <p class="text-[11px] mt-0.5" :class="isTgBotConfigured ? 'text-emerald-400/90' : 'text-slate-500'">
+                    {{ isTgBotConfigured ? `@${form.tg_bot_username} подключён` : 'Бот не настроен (вкладка Основные)' }}
+                  </p>
+                </div>
+                <label class="relative inline-flex items-center" :class="isTgBotConfigured ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'">
+                  <input
+                    id="toggle-onboarding-telegram"
+                    type="checkbox"
+                    v-model="onboardingAllowTelegram"
+                    :disabled="!isTgBotConfigured"
+                    class="sr-only peer"
+                  />
+                  <div class="w-10 h-5 bg-slate-700 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-sky-500"></div>
+                </label>
+              </div>
+
+              <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+                <div class="pr-3">
+                  <div class="text-xs font-semibold text-white flex items-center gap-1.5">
+                    <span class="text-emerald-400">💬</span> WhatsApp (OTP-код WABA)
+                  </div>
+                  <p class="text-[11px] mt-0.5" :class="isWabaConfigured ? 'text-emerald-400/90' : 'text-slate-500'">
+                    {{ isWabaConfigured ? 'WABA подключена' : 'WABA не настроена (вкладка WABA)' }}
+                  </p>
+                </div>
+                <label class="relative inline-flex items-center" :class="isWabaConfigured ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'">
+                  <input
+                    id="toggle-onboarding-whatsapp"
+                    type="checkbox"
+                    v-model="onboardingAllowWhatsapp"
+                    :disabled="!isWabaConfigured"
+                    class="sr-only peer"
+                  />
+                  <div class="w-10 h-5 bg-slate-700 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-600"></div>
+                </label>
+              </div>
+            </div>
           </div>
 
           <!-- Link & QR Code Box -->
@@ -3651,28 +3711,28 @@
       </div>
     </div>
 
-    <!-- WABA Required Alert Modal -->
+    <!-- Auth Channel Required Alert Modal -->
     <div v-if="showWabaRequiredModal" class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
       <div class="bg-slate-950 border border-amber-500/40 rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4">
         <div class="flex items-center gap-3">
           <span class="w-12 h-12 rounded-2xl bg-amber-500/20 text-amber-400 flex items-center justify-center text-2xl font-bold">⚠️</span>
           <div>
-            <h3 class="text-white font-bold text-base">Требуется настройка WABA</h3>
-            <p class="text-amber-400/90 text-xs">WhatsApp Business API не активен</p>
+            <h3 class="text-white font-bold text-base">Требуется канал авторизации</h3>
+            <p class="text-amber-400/90 text-xs">Не включён ни Telegram-бот, ни WABA</p>
           </div>
         </div>
         <p class="text-slate-300 text-sm leading-relaxed">
-          Включение страницы онбординга заблокировано. Для авторизации и регистрации клиентов на веб-странице система отправляет проверочный код через WhatsApp.
+          Для включения страницы онбординга настройте и активируйте хотя бы один канал подтверждения номера гостя: <b>Telegram-бот</b> или <b>WhatsApp (WABA)</b>.
         </p>
-        <p class="text-slate-400 text-xs">
-          Пожалуйста, перейдите в раздел <b>Настройка WABA</b>, укажите Meta Access Token, Phone Number ID и включите тумблер WABA.
-        </p>
-        <div class="flex gap-3 pt-2">
-          <button @click="showWabaRequiredModal = false" type="button" class="flex-1 py-2.5 rounded-xl border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-all cursor-pointer">
+        <div class="flex gap-2 pt-2">
+          <button @click="showWabaRequiredModal = false" type="button" class="px-4 py-2.5 rounded-xl border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-all cursor-pointer">
             Понятно
           </button>
+          <button @click="showWabaRequiredModal = false; activeTab = 'general'" type="button" class="flex-1 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer">
+            Telegram-бот →
+          </button>
           <button @click="showWabaRequiredModal = false; activeTab = 'waba'" type="button" class="flex-1 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer">
-            Настроить WABA →
+            WABA →
           </button>
         </div>
       </div>
@@ -3965,17 +4025,41 @@ const form = ref({
   vision_llm_provider: 'gemini', vision_llm_model: 'gemini-2.5-flash', vision_llm_api_key: '', vision_llm_base_url: '',
 })
 
-// Onboarding page reactive state & WABA guard
+// Onboarding page reactive state & Auth channels guard
 const isWabaConfigured = computed(() => {
   return !!(form.value.is_waba_enabled && form.value.waba_access_token && form.value.waba_phone_number_id)
+})
+const isTgBotConfigured = computed(() => {
+  return !!(form.value.tg_bot_token && form.value.tg_bot_username)
+})
+const onboardingAllowWhatsapp = computed({
+  get: () => form.value.web_onboarding_settings?.allow_whatsapp_auth ?? true,
+  set: (v) => {
+    form.value.web_onboarding_settings = {
+      ...(form.value.web_onboarding_settings || {}),
+      allow_whatsapp_auth: v
+    }
+  }
+})
+const onboardingAllowTelegram = computed({
+  get: () => form.value.web_onboarding_settings?.allow_telegram_auth ?? true,
+  set: (v) => {
+    form.value.web_onboarding_settings = {
+      ...(form.value.web_onboarding_settings || {}),
+      allow_telegram_auth: v
+    }
+  }
+})
+const hasAnyOnboardingAuthChannel = computed(() => {
+  return (isWabaConfigured.value && onboardingAllowWhatsapp.value) || (isTgBotConfigured.value && onboardingAllowTelegram.value)
 })
 const showWabaRequiredModal = ref(false)
 
 function toggleWebOnboarding() {
   if (!form.value.is_web_onboarding_enabled) {
-    if (!isWabaConfigured.value) {
+    if (!hasAnyOnboardingAuthChannel.value) {
       showWabaRequiredModal.value = true
-      toast.error('Для включения страницы онбординга необходимо сначала настроить и включить WABA!')
+      toast.error('Для включения страницы онбординга настройте хотя бы один канал: Telegram-бот или WABA!')
       return
     }
     form.value.is_web_onboarding_enabled = true
@@ -4126,9 +4210,9 @@ async function uploadOnboardingBanner(event) {
 }
 
 async function saveOnboardingSettings() {
-  if (form.value.is_web_onboarding_enabled && !isWabaConfigured.value) {
+  if (form.value.is_web_onboarding_enabled && !hasAnyOnboardingAuthChannel.value) {
     showWabaRequiredModal.value = true
-    toast.error('Для включения страницы онбординга необходимо сначала настроить и включить WABA!')
+    toast.error('Для включения страницы онбординга настройте и включите хотя бы один канал: Telegram-бот или WABA!')
     form.value.is_web_onboarding_enabled = false
     return
   }

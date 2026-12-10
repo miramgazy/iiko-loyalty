@@ -41,6 +41,7 @@ class Customer(models.Model):
     ONBOARDING_SOURCE_CHOICES = (
         ('telegram', 'Telegram'),
         ('web', 'Веб-сайт'),
+        ('web_telegram', 'Веб-сайт (Telegram)'),
     )
     onboarding_source = models.CharField("Тип онбординга", max_length=20, choices=ONBOARDING_SOURCE_CHOICES, default='telegram')
 
@@ -246,6 +247,62 @@ class TerminalPaymentOtp(models.Model):
 
     def __str__(self):
         return f"OTP {self.code} for {self.phone} ({self.organization.name}) - {'OK' if self.is_verified else 'Pending'}"
+
+
+class WebTelegramAuthSession(models.Model):
+    """
+    Short-lived session for authenticating/onboarding a guest on /join/:slug
+    via the organization's Telegram bot deep-link (?start=webauth_<token>) and request_contact.
+    """
+    STATUS_PENDING = 'pending'
+    STATUS_AWAITING_CONTACT = 'awaiting_contact'
+    STATUS_AWAITING_CONFIRM = 'awaiting_confirm'
+    STATUS_NEEDS_DETAILS = 'needs_details'
+    STATUS_COMPLETED = 'completed'
+    STATUS_EXPIRED = 'expired'
+    STATUS_CANCELLED = 'cancelled'
+
+    STATUS_CHOICES = (
+        (STATUS_PENDING, 'Ожидает запуска бота'),
+        (STATUS_AWAITING_CONTACT, 'Ожидает номер телефона'),
+        (STATUS_AWAITING_CONFIRM, 'Ожидает подтверждения входа'),
+        (STATUS_NEEDS_DETAILS, 'Ожидает ввода данных'),
+        (STATUS_COMPLETED, 'Завершена'),
+        (STATUS_EXPIRED, 'Истекла'),
+        (STATUS_CANCELLED, 'Отменена'),
+    )
+
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='web_tg_auth_sessions')
+    session_id = models.CharField("ID сессии (для браузера)", max_length=64, unique=True, db_index=True)
+    start_token = models.CharField("Токен deep-link (/start)", max_length=32, unique=True, db_index=True)
+    exchange_code = models.CharField("Одноразовый код возврата (?tg_auth=)", max_length=64, unique=True, null=True, blank=True, db_index=True)
+    status = models.CharField("Статус", max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    language = models.CharField("Язык", max_length=2, choices=Customer.LANGUAGE_CHOICES, default='kz')
+
+    telegram_id = models.BigIntegerField("Telegram ID", null=True, blank=True, db_index=True)
+    phone = models.CharField("Подтвержденный телефон", max_length=20, blank=True, null=True)
+    tg_first_name = models.CharField("Имя из Telegram", max_length=150, blank=True, default='')
+    tg_last_name = models.CharField("Фамилия из Telegram", max_length=150, blank=True, default='')
+    customer = models.ForeignKey(Customer, on_delete=models.SET_NULL, null=True, blank=True, related_name='web_tg_auth_sessions')
+    is_existing_customer = models.BooleanField("Существующий клиент", default=False)
+    is_consumed = models.BooleanField("Сессия использована", default=False)
+
+    created_at = models.DateTimeField("Создана", auto_now_add=True)
+    updated_at = models.DateTimeField("Обновлена", auto_now=True)
+    expires_at = models.DateTimeField("Истекает", db_index=True)
+
+    class Meta:
+        verbose_name = "Сессия веб-авторизации Telegram"
+        verbose_name_plural = "Сессии веб-авторизации Telegram"
+        ordering = ['-created_at']
+
+    def is_expired(self):
+        from django.utils import timezone
+        return self.expires_at <= timezone.now()
+
+    def __str__(self):
+        return f"WebTgAuth {self.organization.slug} ({self.status}) - {self.phone or self.telegram_id or 'new'}"
+
 
 
 

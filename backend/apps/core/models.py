@@ -234,6 +234,20 @@ class Organization(models.Model):
         return bool(self.is_waba_enabled and self.waba_access_token and self.waba_phone_number_id)
 
     @property
+    def is_tg_bot_configured(self):
+        return bool(self.tg_bot_token and self.tg_bot_username)
+
+    @property
+    def is_web_whatsapp_auth_enabled(self):
+        settings = self.web_onboarding_settings or {}
+        return bool(self.is_waba_configured and settings.get('allow_whatsapp_auth', True))
+
+    @property
+    def is_web_telegram_auth_enabled(self):
+        settings = self.web_onboarding_settings or {}
+        return bool(self.is_tg_bot_configured and settings.get('allow_telegram_auth', True))
+
+    @property
     def is_smsc_configured(self):
         return bool(self.is_smsc_enabled and self.smsc_login and self.smsc_password)
 

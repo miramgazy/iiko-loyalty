@@ -16,6 +16,10 @@ from apps.loyalty.views import (
     WebOnboardingSendOtpView,
     WebOnboardingVerifyView,
     WebOnboardingWalletView,
+    WebOnboardingTelegramInitView,
+    WebOnboardingTelegramStatusView,
+    WebOnboardingTelegramCompleteView,
+    WebOnboardingTelegramExchangeView,
     OrganizationIikoWalletsView,
     DownloadApplePassView,
     AppleWalletDeviceRegistrationView,
@@ -78,6 +82,10 @@ urlpatterns = [
     path('public/onboarding/<str:slug>/send-otp/', WebOnboardingSendOtpView.as_view(), name='web_onboarding_send_otp'),
     path('public/onboarding/<str:slug>/verify/', WebOnboardingVerifyView.as_view(), name='web_onboarding_verify'),
     path('public/onboarding/<str:slug>/wallet/', WebOnboardingWalletView.as_view(), name='web_onboarding_wallet'),
+    path('public/onboarding/<str:slug>/telegram/init/', WebOnboardingTelegramInitView.as_view(), name='web_onboarding_tg_init'),
+    path('public/onboarding/<str:slug>/telegram/status/<str:session_id>/', WebOnboardingTelegramStatusView.as_view(), name='web_onboarding_tg_status'),
+    path('public/onboarding/<str:slug>/telegram/complete/', WebOnboardingTelegramCompleteView.as_view(), name='web_onboarding_tg_complete'),
+    path('public/onboarding/<str:slug>/telegram/exchange/', WebOnboardingTelegramExchangeView.as_view(), name='web_onboarding_tg_exchange'),
 
     # iikoFront Terminal Endpoints
     path('terminal/ping/', TerminalPingView.as_view(), name='terminal_ping'),

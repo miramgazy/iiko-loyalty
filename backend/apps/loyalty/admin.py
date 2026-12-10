@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Customer, IikoWebhookLog, LoyaltyProgram, Visit, CustomerWallet, OnboardingVerificationCode, CustomerTrustedDevice
+from .models import Customer, IikoWebhookLog, LoyaltyProgram, Visit, CustomerWallet, OnboardingVerificationCode, CustomerTrustedDevice, WebTelegramAuthSession
 
 class CustomerWalletInline(admin.TabularInline):
     model = CustomerWallet
@@ -90,4 +90,13 @@ class CustomerTrustedDeviceAdmin(admin.ModelAdmin):
     search_fields = ('customer__phone', 'customer__first_name', 'customer__last_name', 'token', 'device_info')
     readonly_fields = ('token', 'created_at', 'last_used_at')
     raw_id_fields = ('customer',)
+
+
+@admin.register(WebTelegramAuthSession)
+class WebTelegramAuthSessionAdmin(admin.ModelAdmin):
+    list_display = ('organization', 'status', 'phone', 'telegram_id', 'is_existing_customer', 'is_consumed', 'created_at', 'expires_at')
+    list_filter = ('status', 'organization', 'is_existing_customer', 'is_consumed', 'created_at')
+    search_fields = ('phone', 'telegram_id', 'start_token', 'session_id')
+    readonly_fields = ('session_id', 'start_token', 'exchange_code', 'created_at', 'updated_at')
+    raw_id_fields = ('organization', 'customer')
 

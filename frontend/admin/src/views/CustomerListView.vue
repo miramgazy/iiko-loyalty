@@ -289,6 +289,11 @@
                   <span class="w-1.5 h-1.5 rounded-full bg-violet-400"></span>
                   🌐 Веб-сайт
                 </span>
+                <span v-else-if="c.onboarding_source === 'web_telegram'" 
+                  class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-cyan-950/60 text-cyan-300 border border-cyan-800/80 font-medium">
+                  <span class="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>
+                  🌐 Веб (Telegram)
+                </span>
                 <span v-else 
                   class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-sky-950/60 text-sky-300 border border-sky-800/80 font-medium">
                   <span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span>

@@ -1757,6 +1757,260 @@ class TerminalPaymentOtpTests(APITestCase):
         self.assertEqual(res_test.data["sent_payload"]["event"], "bonus_payment_otp_test")
 
 
+class WebOnboardingTelegramAuthTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(
+            name="Samal Cafe",
+            slug="samal-cafe",
+            tg_bot_token="987654:TEST_BOT_TOKEN",
+            tg_bot_username="samal_loyalty_bot",
+            is_web_onboarding_enabled=True,
+            is_waba_enabled=False,
+        )
+
+    def test_info_returns_telegram_auth_enabled_by_default_when_bot_configured(self):
+        res = self.client.get(f"/api/loyalty/public/onboarding/{self.org.slug}/info/")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data["is_telegram_auth_enabled"])
+        self.assertFalse(res.data["is_whatsapp_auth_enabled"])
+        self.assertEqual(res.data["tg_bot_username"], "samal_loyalty_bot")
+
+    def test_serializer_allows_web_onboarding_with_tg_bot_only(self):
+        from apps.core.serializers import OrganizationSettingsSerializer
+        org_no_waba = Organization.objects.create(
+            name="TG Only Cafe",
+            slug="tg-only-cafe",
+            tg_bot_token="111222:TG_ONLY_TOKEN",
+            tg_bot_username="tg_only_bot",
+            is_waba_enabled=False,
+            is_web_onboarding_enabled=False,
+        )
+        ser = OrganizationSettingsSerializer(
+            instance=org_no_waba,
+            data={"is_web_onboarding_enabled": True},
+            partial=True,
+        )
+        self.assertTrue(ser.is_valid(), ser.errors)
+
+        # If both channels are disabled, validation must fail
+        ser_bad = OrganizationSettingsSerializer(
+            instance=org_no_waba,
+            data={
+                "is_web_onboarding_enabled": True,
+                "web_onboarding_settings": {"allow_telegram_auth": False, "allow_whatsapp_auth": False},
+            },
+            partial=True,
+        )
+        self.assertFalse(ser_bad.is_valid())
+        self.assertIn("is_web_onboarding_enabled", ser_bad.errors)
+
+    @patch('apps.loyalty.tasks.sync_customer_to_iiko.delay')
+    @patch('apps.loyalty.views.send_telegram_message')
+    def test_new_guest_full_telegram_web_onboarding_flow(self, mock_send_tg, mock_sync):
+        from apps.loyalty.models import WebTelegramAuthSession
+
+        # 1. Init session from web
+        res_init = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/init/",
+            {"language": "ru"},
+            format="json",
+        )
+        self.assertEqual(res_init.status_code, 200)
+        session_id = res_init.data["session_id"]
+        deep_link = res_init.data["deep_link"]
+        self.assertIn("https://t.me/samal_loyalty_bot?start=webauth_", deep_link)
+
+        session = WebTelegramAuthSession.objects.get(session_id=session_id)
+        self.assertEqual(session.status, WebTelegramAuthSession.STATUS_PENDING)
+
+        webhook_url = f"/api/loyalty/webhook/{self.org.id}/{self.org.tg_bot_token}/"
+
+        # 2. Bot receives /start webauth_<start_token>
+        res_start = self.client.post(
+            webhook_url,
+            {
+                "message": {
+                    "chat": {"id": 555001},
+                    "from": {"id": 555001, "first_name": "Айгерим", "last_name": "Ильясова"},
+                    "text": f"/start webauth_{session.start_token}",
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(res_start.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.status, WebTelegramAuthSession.STATUS_AWAITING_CONTACT)
+        self.assertEqual(session.telegram_id, 555001)
+        # Verify request_contact keyboard was sent
+        _, kwargs = mock_send_tg.call_args
+        self.assertTrue(kwargs["reply_markup"]["keyboard"][0][0]["request_contact"])
+
+        # 3. Spoofed foreign contact (user_id != from.id) must be rejected
+        res_spoof = self.client.post(
+            webhook_url,
+            {
+                "message": {
+                    "chat": {"id": 555001},
+                    "from": {"id": 555001, "first_name": "Айгерим"},
+                    "contact": {"user_id": 999999, "phone_number": "+77019999999"},
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(res_spoof.status_code, 200)
+        self.assertEqual(res_spoof.data["status"], "invalid_contact_owner")
+        session.refresh_from_db()
+        self.assertEqual(session.status, WebTelegramAuthSession.STATUS_AWAITING_CONTACT)
+
+        # 4. Valid own contact shared
+        res_contact = self.client.post(
+            webhook_url,
+            {
+                "message": {
+                    "chat": {"id": 555001},
+                    "from": {"id": 555001, "first_name": "Айгерим", "last_name": "Ильясова"},
+                    "contact": {
+                        "user_id": 555001,
+                        "phone_number": "77771858667",
+                        "first_name": "Айгерим",
+                        "last_name": "Ильясова",
+                    },
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(res_contact.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.status, WebTelegramAuthSession.STATUS_NEEDS_DETAILS)
+        self.assertEqual(session.phone, "+77771858667")
+
+        # Phone & telegram_id are already persisted on Customer with onboarding_source='web_telegram'
+        cust = Customer.objects.get(organization=self.org, phone="+77771858667")
+        self.assertEqual(cust.telegram_id, 555001)
+        self.assertEqual(cust.onboarding_source, "web_telegram")
+
+        # 5. Web polls status -> receives needs_details with prefill
+        res_status = self.client.get(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/status/{session_id}/"
+        )
+        self.assertEqual(res_status.status_code, 200)
+        self.assertEqual(res_status.data["status"], "needs_details")
+        self.assertEqual(res_status.data["prefill"]["phone"], "+77771858667")
+        self.assertEqual(res_status.data["prefill"]["first_name"], "Айгерим")
+
+        # 6. Complete without personal data consent -> 400
+        res_no_consent = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/complete/",
+            {
+                "session_id": session_id,
+                "first_name": "Айгерим",
+                "birthday": "1996-05-15",
+                "consent_accepted": False,
+            },
+            format="json",
+        )
+        self.assertEqual(res_no_consent.status_code, 400)
+
+        # 7. Complete with consent -> issues card, 180-day device_token, syncs to iiko
+        res_complete = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/complete/",
+            {
+                "session_id": session_id,
+                "first_name": "Айгерим",
+                "last_name": "Ильясова",
+                "birthday": "1996-05-15",
+                "language": "ru",
+                "consent_accepted": True,
+            },
+            format="json",
+        )
+        self.assertEqual(res_complete.status_code, 200)
+        self.assertEqual(res_complete.data["status"], "success")
+        self.assertTrue(res_complete.data["device_token"])
+        self.assertEqual(res_complete.data["customer"]["phone"], "+77771858667")
+        self.assertTrue(res_complete.data["customer"]["card_number"])
+        mock_sync.assert_called_once()
+
+        cust.refresh_from_db()
+        self.assertEqual(cust.onboarding_source, "web_telegram")
+        self.assertEqual(str(cust.birthday), "1996-05-15")
+
+    @patch('apps.loyalty.tasks.sync_customer_to_iiko.delay')
+    @patch('apps.loyalty.views.answer_callback_query')
+    @patch('apps.loyalty.views.send_telegram_message')
+    def test_existing_guest_repeat_telegram_login_with_confirm_and_exchange(self, mock_send_tg, mock_answer_cb, mock_sync):
+        from apps.loyalty.models import WebTelegramAuthSession
+
+        existing = Customer.objects.create(
+            organization=self.org,
+            telegram_id=777002,
+            phone="+77012223344",
+            first_name="Марат",
+            iiko_card_number="8844221100",
+            onboarding_source="web_telegram",
+        )
+
+        res_init = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/init/",
+            {"language": "ru"},
+            format="json",
+        )
+        session = WebTelegramAuthSession.objects.get(session_id=res_init.data["session_id"])
+        webhook_url = f"/api/loyalty/webhook/{self.org.id}/{self.org.tg_bot_token}/"
+
+        # 1. /start -> awaiting_confirm with "✅ Войти" button
+        res_start = self.client.post(
+            webhook_url,
+            {
+                "message": {
+                    "chat": {"id": 777002},
+                    "from": {"id": 777002, "first_name": "Марат"},
+                    "text": f"/start webauth_{session.start_token}",
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(res_start.status_code, 200)
+        self.assertEqual(res_start.data["status"], "awaiting_confirm")
+
+        # 2. User clicks "✅ Войти" callback
+        res_cb = self.client.post(
+            webhook_url,
+            {
+                "callback_query": {
+                    "id": "cb_123",
+                    "from": {"id": 777002, "first_name": "Марат"},
+                    "data": f"webauth_confirm_{session.start_token}",
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(res_cb.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.status, WebTelegramAuthSession.STATUS_COMPLETED)
+        self.assertTrue(session.exchange_code)
+
+        # 3. Exchange one-time code -> completed + device_token
+        res_ex = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/exchange/",
+            {"exchange_code": session.exchange_code},
+            format="json",
+        )
+        self.assertEqual(res_ex.status_code, 200)
+        self.assertEqual(res_ex.data["status"], "completed")
+        self.assertTrue(res_ex.data["device_token"])
+        self.assertEqual(res_ex.data["customer"]["id"], existing.id)
+
+        # 4. Reusing the same exchange_code must fail
+        res_ex2 = self.client.post(
+            f"/api/loyalty/public/onboarding/{self.org.slug}/telegram/exchange/",
+            {"exchange_code": session.exchange_code},
+            format="json",
+        )
+        self.assertEqual(res_ex2.status_code, 400)
+
+
+
 
 
 

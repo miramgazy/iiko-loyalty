@@ -83,6 +83,7 @@ class OrganizationSettingsSerializer(serializers.ModelSerializer):
     is_smsc_configured = serializers.BooleanField(read_only=True)
     is_custom_otp_configured = serializers.BooleanField(read_only=True)
     has_custom_otp_credentials = serializers.BooleanField(read_only=True)
+    is_tg_bot_configured = serializers.BooleanField(read_only=True)
     brand_color = serializers.CharField(read_only=True)
 
     class Meta:
@@ -90,6 +91,7 @@ class OrganizationSettingsSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'slug', 'address',
             'tg_bot_token', 'tg_bot_username', 'tma_name', 'tma_direct_link',
+            'is_tg_bot_configured',
             'is_waba_enabled', 'waba_access_token', 'waba_business_account_id', 'waba_phone_number_id',
             'is_waba_configured',
             'is_smsc_enabled', 'smsc_login', 'smsc_password', 'smsc_sender', 'is_smsc_configured',
@@ -110,7 +112,7 @@ class OrganizationSettingsSerializer(serializers.ModelSerializer):
             'vision_llm_provider', 'vision_llm_model', 'vision_llm_api_key', 'vision_llm_base_url'
         ]
         read_only_fields = [
-            'id', 'slug', 'is_waba_configured', 'is_smsc_configured',
+            'id', 'slug', 'is_waba_configured', 'is_tg_bot_configured', 'is_smsc_configured',
             'is_custom_otp_configured', 'has_custom_otp_credentials',
             'brand_color', 'is_loyalty_enabled', 'is_analytics_enabled',
             'is_ai_agent_enabled', 'is_invoices_enabled'
@@ -129,9 +131,22 @@ class OrganizationSettingsSerializer(serializers.ModelSerializer):
             if waba_token == '••••••••' and self.instance and self.instance.waba_access_token:
                 waba_token = self.instance.waba_access_token
 
-            if not (is_waba_enabled and waba_token and waba_phone_id):
+            tg_bot_token = attrs.get('tg_bot_token') if 'tg_bot_token' in attrs else (self.instance.tg_bot_token if self.instance else None)
+            tg_bot_username = attrs.get('tg_bot_username') if 'tg_bot_username' in attrs else (self.instance.tg_bot_username if self.instance else None)
+            if tg_bot_token == '••••••••' and self.instance and self.instance.tg_bot_token:
+                tg_bot_token = self.instance.tg_bot_token
+
+            onboarding_settings = attrs.get('web_onboarding_settings')
+            if onboarding_settings is None and self.instance:
+                onboarding_settings = self.instance.web_onboarding_settings or {}
+            onboarding_settings = onboarding_settings or {}
+
+            waba_ready = bool(is_waba_enabled and waba_token and waba_phone_id and onboarding_settings.get('allow_whatsapp_auth', True))
+            tg_ready = bool(tg_bot_token and tg_bot_username and onboarding_settings.get('allow_telegram_auth', True))
+
+            if not (waba_ready or tg_ready):
                 raise serializers.ValidationError({
-                    'is_web_onboarding_enabled': 'Для включения страницы онбординга необходимо сначала настроить и включить WABA (WhatsApp Business API).'
+                    'is_web_onboarding_enabled': 'Для включения страницы онбординга необходимо настроить и включить хотя бы один канал авторизации: WhatsApp (WABA) или Telegram-бот.'
                 })
 
         # Validate custom OTP webhook settings
