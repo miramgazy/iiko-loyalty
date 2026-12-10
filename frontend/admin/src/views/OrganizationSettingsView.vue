@@ -565,6 +565,175 @@
         </div>
       </div>
 
+      <!-- TAB: Custom External OTP Webhook -->
+      <div v-show="activeTab === 'custom_otp'" class="space-y-6">
+        <div class="bg-slate-900 rounded-2xl border border-slate-800 p-6 space-y-6">
+          <div class="flex items-center justify-between border-b border-slate-800 pb-5">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="text-xl">🔔</span>
+                <h3 class="text-lg font-bold text-white">Внешний канал OTP (Webhook / Push)</h3>
+                <span v-if="form.is_custom_otp_enabled" class="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  Приоритетный
+                </span>
+              </div>
+              <p class="text-slate-400 text-sm mt-1">Передача 4-значного кода подтверждения во внешний сервис (например, для Push-уведомлений в мобильном приложении)</p>
+            </div>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <input type="checkbox" v-model="form.is_custom_otp_enabled" class="sr-only peer">
+              <div class="w-11 h-6 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+              <span class="ml-3 text-sm font-medium" :class="form.is_custom_otp_enabled ? 'text-emerald-400' : 'text-slate-500'">
+                {{ form.is_custom_otp_enabled ? 'Включено' : 'Выключено' }}
+              </span>
+            </label>
+          </div>
+
+          <!-- Priority Mode Info Banner -->
+          <div class="rounded-xl p-4 border text-xs leading-relaxed"
+               :class="form.is_custom_otp_enabled
+                 ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                 : 'bg-slate-800/60 border-slate-700/60 text-slate-300'">
+            <p class="font-semibold mb-1">⚡ Как работает приоритетный режим:</p>
+            <ul class="list-disc list-inside space-y-1 opacity-90">
+              <li>При включении коды подтверждения на кассе отправляются <b>только</b> через этот внешний API (автоматическая отправка в Telegram, WhatsApp и SMS для OTP отключается; рассылки и онбординг продолжают работать штатно).</li>
+              <li>Если у организации настроен <b>WhatsApp (WABA)</b>, то через <b>15 секунд бездействия</b> в окне кассы автоматически появится резервная кнопка <b>«Отправить код по WhatsApp»</b>.</li>
+            </ul>
+          </div>
+
+          <!-- Main fields -->
+          <div class="space-y-4">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="form-label">Название канала (отображается на кассе)</label>
+                <input v-model="form.custom_otp_channel_name" type="text" maxlength="64" class="form-input text-sm" placeholder="Например: Мобильное приложение" />
+                <p class="text-[11px] text-slate-500 mt-1">Кассир увидит: «Код отправлен в: {{ form.custom_otp_channel_name || 'Мобильное приложение' }}»</p>
+              </div>
+              <div>
+                <label class="form-label">Таймаут ожидания ответа (сек.)</label>
+                <input v-model.number="form.custom_otp_timeout_seconds" type="number" min="2" max="9" class="form-input font-mono text-sm" />
+                <p class="text-[11px] text-slate-500 mt-1">Рекомендуется 5–7 сек. (допустимо 2–9 сек., чтобы укладываться в таймаут кассы)</p>
+              </div>
+            </div>
+
+            <div>
+              <label class="form-label">URL принимающего API (Webhook)</label>
+              <input v-model="form.custom_otp_webhook_url" type="url" class="form-input font-mono text-sm" placeholder="https://api.partner-app.kz/v1/otp/push" />
+              <p class="text-[11px] text-slate-500 mt-1">Endpoint стороннего сервиса, который примет POST JSON с кодом и отправит Push-уведомление клиенту</p>
+            </div>
+
+            <!-- Secret Token with Generate & Copy -->
+            <div>
+              <label class="form-label">Секретный токен авторизации (передается стороннему сервису)</label>
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative flex-1 min-w-[240px]">
+                  <input
+                    v-model="form.custom_otp_token"
+                    :type="showCustomOtpToken ? 'text' : 'password'"
+                    class="form-input pr-12 font-mono text-sm"
+                    placeholder="Нажмите «Сгенерировать токен»"
+                  />
+                  <button
+                    type="button"
+                    @click="showCustomOtpToken = !showCustomOtpToken"
+                    class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+                  >
+                    {{ showCustomOtpToken ? '🙈' : '👁' }}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  @click="generateCustomOtpToken"
+                  :disabled="generatingCustomOtpToken"
+                  class="px-4 py-3 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 text-xs font-semibold rounded-xl border border-emerald-500/30 transition-colors flex items-center gap-2 disabled:opacity-50"
+                >
+                  <span v-if="generatingCustomOtpToken" class="w-3.5 h-3.5 border-2 border-emerald-400/30 border-t-emerald-400 rounded-full animate-spin"></span>
+                  <span>🔑 Сгенерировать токен</span>
+                </button>
+
+                <button
+                  type="button"
+                  v-if="lastGeneratedCustomOtpToken || (form.custom_otp_token && form.custom_otp_token !== '••••••••')"
+                  @click="copyCustomOtpToken"
+                  class="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-xl border border-slate-700 transition-colors"
+                >
+                  📋 Копировать
+                </button>
+              </div>
+              <p class="text-[11px] text-slate-500 mt-1">
+                Токен передается в заголовках <code class="text-slate-300">Authorization: Bearer &lt;token&gt;</code>, <code class="text-slate-300">X-OTP-Token</code> и используется для HMAC-SHA256 подписи <code class="text-slate-300">X-OTP-Signature</code>.
+              </p>
+            </div>
+
+            <!-- Extra Headers (Optional) -->
+            <div class="bg-slate-800/40 rounded-xl p-4 border border-slate-800 space-y-3">
+              <div class="flex items-center justify-between">
+                <div>
+                  <span class="text-xs font-semibold text-slate-300">Дополнительные HTTP-заголовки (опционально)</span>
+                  <p class="text-[11px] text-slate-500">Если сторонний API требует доп. заголовки, например <code class="text-slate-400">X-App-Id</code></p>
+                </div>
+                <button
+                  type="button"
+                  @click="addCustomOtpHeaderRow"
+                  class="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700"
+                >
+                  + Добавить заголовок
+                </button>
+              </div>
+              <div v-if="customOtpHeaderRows.length > 0" class="space-y-2">
+                <div v-for="(row, idx) in customOtpHeaderRows" :key="idx" class="flex items-center gap-2">
+                  <input v-model="row.key" type="text" class="form-input !py-2 font-mono text-xs flex-1" placeholder="Имя заголовка (напр. X-App-Id)" />
+                  <input v-model="row.value" type="text" class="form-input !py-2 font-mono text-xs flex-1" placeholder="Значение" />
+                  <button type="button" @click="removeCustomOtpHeaderRow(idx)" class="px-2.5 py-2 text-xs text-rose-400 hover:text-rose-300 bg-rose-500/10 rounded-lg border border-rose-500/20">✕</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Actions: Test, Download Docs, Save -->
+          <div class="pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                @click="openCustomOtpTestModal"
+                :disabled="!form.has_custom_otp_credentials"
+                class="px-4 py-2.5 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 text-sm font-semibold rounded-xl transition-colors border border-indigo-500/30 disabled:opacity-40 disabled:cursor-not-allowed"
+                :title="!form.has_custom_otp_credentials ? 'Сначала укажите URL, сгенерируйте токен и сохраните настройки' : 'Отправить тестовый JSON запрос'"
+              >
+                🧪 Тестовая отправка
+              </button>
+
+              <button
+                type="button"
+                @click="downloadCustomOtpDoc('html')"
+                :disabled="!form.has_custom_otp_credentials || downloadingCustomOtpDoc"
+                class="px-4 py-2.5 bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 text-sm font-semibold rounded-xl transition-colors border border-sky-500/30 flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                :title="!form.has_custom_otp_credentials ? 'Станет доступно после сохранения URL и токена' : 'Скачать готовую документацию (HTML / PDF)'"
+              >
+                <span v-if="downloadingCustomOtpDoc" class="w-3.5 h-3.5 border-2 border-sky-400/30 border-t-sky-400 rounded-full animate-spin"></span>
+                <span>📄 Скачать документацию (HTML)</span>
+              </button>
+
+              <button
+                type="button"
+                @click="downloadCustomOtpDoc('md')"
+                :disabled="!form.has_custom_otp_credentials || downloadingCustomOtpDoc"
+                class="px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition-colors border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                title="Скачать документацию в формате Markdown (.md)"
+              >
+                ⬇ .MD
+              </button>
+            </div>
+
+            <SaveButton :saving="savingCustomOtp" @save="saveCustomOtpSettings" />
+          </div>
+
+          <p v-if="!form.has_custom_otp_credentials" class="text-xs text-slate-500">
+            ℹ️ Укажите <b>URL принимающего API</b>, нажмите <b>«Сгенерировать токен»</b> и <b>«Сохранить»</b> — после этого откроются кнопки тестовой отправки и скачивания справочного документа для передачи разработчикам стороннего сервиса.
+          </p>
+        </div>
+      </div>
+
       <!-- TAB: iiko Cloud API Integration -->
       <div v-show="activeTab === 'iiko'" class="bg-slate-900 rounded-2xl border border-slate-800 p-6 space-y-5">
         <div>
@@ -3274,6 +3443,69 @@
       </div>
     </div>
 
+    <!-- Custom External OTP Test Modal -->
+    <div v-if="showCustomOtpTestModal" class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div class="bg-slate-950 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+          <h2 class="text-base font-bold text-white flex items-center gap-2">
+            <span>🧪</span> Тестовая отправка во внешний OTP API
+          </h2>
+          <button @click="showCustomOtpTestModal = false" class="text-slate-500 hover:text-white">✕</button>
+        </div>
+
+        <form @submit.prevent="sendCustomOtpTest" class="space-y-4">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="form-label">Номер телефона</label>
+              <input v-model="customOtpTestForm.phone" type="text" class="form-input font-mono text-sm" placeholder="+77011234567" required />
+            </div>
+            <div>
+              <label class="form-label">Номер карты</label>
+              <input v-model="customOtpTestForm.card_number" type="text" class="form-input font-mono text-sm" placeholder="00001234" />
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="form-label">Имя клиента</label>
+              <input v-model="customOtpTestForm.customer_name" type="text" class="form-input text-sm" placeholder="Тестовый Гость" />
+            </div>
+            <div>
+              <label class="form-label">Тестовый код / Сумма</label>
+              <div class="grid grid-cols-2 gap-2">
+                <input v-model="customOtpTestForm.code" type="text" maxlength="6" class="form-input font-mono text-sm" placeholder="1234" />
+                <input v-model.number="customOtpTestForm.amount" type="number" class="form-input font-mono text-sm" placeholder="500" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Diagnostic Result Box -->
+          <div v-if="customOtpTestResult" class="rounded-xl p-3.5 border text-xs space-y-2"
+               :class="customOtpTestResult.success ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200' : 'bg-rose-500/10 border-rose-500/30 text-rose-200'">
+            <div class="flex items-center justify-between font-semibold">
+              <span>{{ customOtpTestResult.success ? '✅ Успешно доставлено' : '❌ Ошибка отправки' }}</span>
+              <span class="font-mono opacity-80">
+                <template v-if="customOtpTestResult.status_code">HTTP {{ customOtpTestResult.status_code }} • </template>
+                {{ customOtpTestResult.latency_ms ?? 0 }} мс
+              </span>
+            </div>
+            <p class="opacity-90">{{ customOtpTestResult.message || customOtpTestResult.error }}</p>
+            <div v-if="customOtpTestResult.response_body">
+              <div class="text-[10px] uppercase tracking-wider opacity-70 mb-1">Ответ стороннего сервера:</div>
+              <pre class="bg-slate-950/70 p-2 rounded-lg overflow-x-auto text-[11px] font-mono max-h-32">{{ customOtpTestResult.response_body }}</pre>
+            </div>
+          </div>
+
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" @click="showCustomOtpTestModal = false" class="px-4 py-2 text-xs text-slate-400 hover:text-white">Закрыть</button>
+            <button type="submit" :disabled="sendingCustomOtpTest" class="px-5 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl transition-all flex items-center gap-2 disabled:opacity-50">
+              <span v-if="sendingCustomOtpTest" class="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
+              <span>Отправить тест</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- WABA Dispatch Logs Modal (with Date Range & Excel Export) -->
     <div v-if="showWabaLogsModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-3 md:p-6 animate-in fade-in duration-200">
       <div class="bg-slate-950 border border-slate-800 rounded-3xl w-full max-w-6xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
@@ -3474,6 +3706,7 @@ const tabs = computed(() => {
     { id: 'general', label: 'Основные / Telegram' },
     { id: 'waba', label: 'Настройка WABA' },
     { id: 'smsc', label: 'SMS-Центр (SMSC)' },
+    { id: 'custom_otp', label: 'Внешний канал OTP' },
     { id: 'iiko', label: 'Интеграция iiko Cloud API' },
     { id: 'iiko_server', label: 'Интеграция iiko Server API' },
   ]
@@ -3703,6 +3936,14 @@ const form = ref({
   smsc_login: '',
   smsc_password: '',
   smsc_sender: '',
+  is_custom_otp_enabled: false,
+  custom_otp_channel_name: 'Мобильное приложение',
+  custom_otp_webhook_url: '',
+  custom_otp_token: '',
+  custom_otp_timeout_seconds: 7,
+  custom_otp_extra_headers: {},
+  is_custom_otp_configured: false,
+  has_custom_otp_credentials: false,
   iiko_integration_type: 'iiko_transport',
   iiko_api_base_url: 'https://api-ru.iiko.services/api/1',
   iiko_api_login: '', iiko_app_id: '', iiko_client_secret: '', iiko_organization_id: '', iiko_loyalty_program_id: '',
@@ -4454,6 +4695,7 @@ async function load() {
     if (form.value.is_analytics_enabled) {
       await loadPresets()
     }
+    syncCustomOtpHeaderRowsFromForm()
     if (activeTab.value === 'waba') {
       await loadWabaData()
     } else if (activeTab.value === 'loyalty_programs') {
@@ -5546,6 +5788,194 @@ async function sendSmscTest() {
     toast.error(e.response?.data?.error || 'Ошибка отправки тестового SMS')
   } finally {
     sendingSmscTest.value = false
+  }
+}
+
+// ==========================================
+// CUSTOM EXTERNAL OTP CHANNEL (WEBHOOK)
+// ==========================================
+const showCustomOtpToken = ref(false)
+const savingCustomOtp = ref(false)
+const generatingCustomOtpToken = ref(false)
+const lastGeneratedCustomOtpToken = ref('')
+const downloadingCustomOtpDoc = ref(false)
+const customOtpHeaderRows = ref([])
+
+const showCustomOtpTestModal = ref(false)
+const sendingCustomOtpTest = ref(false)
+const customOtpTestResult = ref(null)
+const customOtpTestForm = ref({
+  phone: '',
+  card_number: '00001234',
+  customer_name: 'Тестовый Гость',
+  code: '1234',
+  amount: 500,
+})
+
+function syncCustomOtpHeaderRowsFromForm() {
+  const raw = form.value.custom_otp_extra_headers
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    customOtpHeaderRows.value = Object.entries(raw).map(([key, value]) => ({
+      key,
+      value: String(value ?? ''),
+    }))
+  } else {
+    customOtpHeaderRows.value = []
+  }
+}
+
+function addCustomOtpHeaderRow() {
+  customOtpHeaderRows.value.push({ key: '', value: '' })
+}
+
+function removeCustomOtpHeaderRow(idx) {
+  customOtpHeaderRows.value.splice(idx, 1)
+}
+
+function buildExtraHeadersDict() {
+  const dict = {}
+  for (const row of customOtpHeaderRows.value) {
+    const k = (row.key || '').trim()
+    if (k) {
+      dict[k] = (row.value || '').trim()
+    }
+  }
+  return dict
+}
+
+async function generateCustomOtpToken() {
+  if (form.value.custom_otp_token && !confirm('Сгенерировать новый токен? Старый токен сразу перестанет действовать — его нужно будет обновить в стороннем сервисе.')) {
+    return
+  }
+  generatingCustomOtpToken.value = true
+  try {
+    const res = await api.post(`/core/organizations/${auth.currentOrgId}/custom-otp/generate-token/`)
+    lastGeneratedCustomOtpToken.value = res.data.token
+    form.value.custom_otp_token = res.data.token
+    form.value.has_custom_otp_credentials = !!res.data.has_custom_otp_credentials
+    form.value.is_custom_otp_configured = !!res.data.is_custom_otp_configured
+    showCustomOtpToken.value = true
+    toast.success('Секретный токен сгенерирован и сохранен! Скопируйте его или скачайте документацию.')
+  } catch (e) {
+    toast.error(e.response?.data?.error || 'Не удалось сгенерировать токен')
+  } finally {
+    generatingCustomOtpToken.value = false
+  }
+}
+
+async function copyCustomOtpToken() {
+  const val = lastGeneratedCustomOtpToken.value || form.value.custom_otp_token
+  if (!val || val === '••••••••') {
+    toast.error('Токен скрыт. Вы можете скачать документацию или сгенерировать новый токен.')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(val)
+    toast.success('Токен скопирован в буфер обмена')
+  } catch {
+    toast.error('Не удалось скопировать токен')
+  }
+}
+
+async function saveCustomOtpSettings() {
+  savingCustomOtp.value = true
+  try {
+    const extraHeaders = buildExtraHeadersDict()
+    const payload = {
+      is_custom_otp_enabled: !!form.value.is_custom_otp_enabled,
+      custom_otp_channel_name: (form.value.custom_otp_channel_name || '').trim() || 'Мобильное приложение',
+      custom_otp_webhook_url: (form.value.custom_otp_webhook_url || '').trim(),
+      custom_otp_timeout_seconds: Number(form.value.custom_otp_timeout_seconds) || 7,
+      custom_otp_extra_headers: extraHeaders,
+    }
+    if (form.value.custom_otp_token && form.value.custom_otp_token !== '••••••••') {
+      payload.custom_otp_token = form.value.custom_otp_token.trim()
+    }
+    const res = await api.patch(`/core/organizations/${auth.currentOrgId}/settings/`, payload)
+    form.value.is_custom_otp_enabled = res.data.is_custom_otp_enabled
+    form.value.custom_otp_channel_name = res.data.custom_otp_channel_name
+    form.value.custom_otp_webhook_url = res.data.custom_otp_webhook_url
+    form.value.custom_otp_token = res.data.custom_otp_token
+    form.value.custom_otp_timeout_seconds = res.data.custom_otp_timeout_seconds
+    form.value.custom_otp_extra_headers = res.data.custom_otp_extra_headers || {}
+    form.value.is_custom_otp_configured = !!res.data.is_custom_otp_configured
+    form.value.has_custom_otp_credentials = !!res.data.has_custom_otp_credentials
+    syncCustomOtpHeaderRowsFromForm()
+    toast.success('Настройки внешнего OTP-канала сохранены')
+  } catch (e) {
+    const msg = Object.values(e.response?.data || {}).flat().join(', ') || 'Ошибка сохранения настроек'
+    toast.error(msg)
+  } finally {
+    savingCustomOtp.value = false
+  }
+}
+
+function openCustomOtpTestModal() {
+  customOtpTestResult.value = null
+  showCustomOtpTestModal.value = true
+}
+
+async function sendCustomOtpTest() {
+  if (!customOtpTestForm.value.phone.trim()) {
+    toast.error('Укажите номер телефона')
+    return
+  }
+  sendingCustomOtpTest.value = true
+  customOtpTestResult.value = null
+  try {
+    const res = await api.post(`/core/organizations/${auth.currentOrgId}/custom-otp/send-test/`, {
+      phone: customOtpTestForm.value.phone.trim(),
+      card_number: (customOtpTestForm.value.card_number || '').trim(),
+      customer_name: (customOtpTestForm.value.customer_name || 'Тестовый Гость').trim(),
+      code: (customOtpTestForm.value.code || '1234').trim(),
+      amount: Number(customOtpTestForm.value.amount) || 500,
+    })
+    customOtpTestResult.value = {
+      success: true,
+      message: res.data.message,
+      status_code: res.data.status_code,
+      latency_ms: res.data.latency_ms,
+      response_body: res.data.response_body,
+    }
+    toast.success(res.data.message || 'Тестовый запрос успешно отправлен!')
+  } catch (e) {
+    const d = e.response?.data || {}
+    customOtpTestResult.value = {
+      success: false,
+      error: d.error || 'Ошибка отправки тестового запроса',
+      status_code: d.status_code,
+      latency_ms: d.latency_ms,
+      response_body: d.response_body,
+    }
+    toast.error(d.error || 'Ошибка отправки тестового запроса')
+  } finally {
+    sendingCustomOtpTest.value = false
+  }
+}
+
+async function downloadCustomOtpDoc(format = 'html') {
+  downloadingCustomOtpDoc.value = true
+  try {
+    const res = await api.get(`/core/organizations/${auth.currentOrgId}/custom-otp/integration-doc/`, {
+      params: { doc_format: format },
+      responseType: 'blob',
+    })
+    const ext = format === 'md' ? 'md' : 'html'
+    const slug = form.value.slug || auth.currentOrgId
+    const blob = new Blob([res.data], { type: format === 'md' ? 'text/markdown;charset=utf-8' : 'text/html;charset=utf-8' })
+    const url = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', `otp-integration-guide-${slug}.${ext}`)
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.URL.revokeObjectURL(url)
+    toast.success('Документация интеграции скачана')
+  } catch (e) {
+    toast.error('Не удалось скачать документацию. Убедитесь, что URL и токен сохранены.')
+  } finally {
+    downloadingCustomOtpDoc.value = false
   }
 }
 

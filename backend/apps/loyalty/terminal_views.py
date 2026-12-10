@@ -321,85 +321,123 @@ class TerminalRequestCodeView(APIView):
             expires_at=timezone.now() + timedelta(seconds=180)
         )
 
-        # 6. Cascading delivery: Telegram -> WhatsApp -> SMS-Center
+        # 6. Delivery routing
+        # If priority custom OTP channel (Webhook) is enabled, use ONLY it initially
+        # (Telegram/WABA/SMS are skipped; WhatsApp remains available as a manual fallback button on POS after 15s)
         channel = None
+        channel_label = ""
         delivery_error = None
+        delivery_error_code = None
         not_on_whatsapp = False
+        card_number = (customer.iiko_card_number or "") if customer else ""
 
-        # Priority 1: Telegram
-        if customer and customer.telegram_id and org.tg_bot_token:
-            try:
-                text = (
-                    f"🔐 Код подтверждения оплаты бонусами: {code}\n"
-                    f"Сумма списания: {amount} бонусов\n"
-                    f"Заведение: {org.name}\n\n"
-                    f"Никому не сообщайте этот код, кроме кассира."
-                )
-                send_telegram_message(org.tg_bot_token, customer.telegram_id, text)
-                channel = "telegram"
-                logger.info(f"Terminal OTP {code} sent via Telegram to {customer.telegram_id} (org {org.slug})")
-            except Exception as e:
-                logger.error(f"Failed to send Telegram OTP: {e}")
-                delivery_error = str(e)
+        if org.is_custom_otp_enabled:
+            from apps.core.services.custom_otp_service import CustomOtpWebhookService
+            custom_service = CustomOtpWebhookService(org)
+            custom_res = custom_service.send_otp(
+                phone=clean_phone,
+                code=code,
+                card_number=card_number,
+                customer_name=customer_name,
+                terminal_id=str(terminal.terminal_id),
+                terminal_name=terminal.name,
+                amount=float(amount),
+                order_id=order_id,
+                session_id=str(otp.session_id),
+                expires_in_seconds=180,
+            )
+            if custom_res.get("success"):
+                channel = "custom"
+                channel_label = custom_res.get("channel_label") or org.custom_otp_channel_name or "Мобильное приложение"
+            else:
+                delivery_error = custom_res.get("error") or "Не удалось отправить код через внешний сервис."
+                delivery_error_code = custom_res.get("error_code") or "CUSTOM_OTP_DELIVERY_FAILED"
+        else:
+            # Standard cascading delivery: Telegram -> WhatsApp -> SMS-Center
+            # Priority 1: Telegram
+            if customer and customer.telegram_id and org.tg_bot_token:
+                try:
+                    text = (
+                        f"🔐 Код подтверждения оплаты бонусами: {code}\n"
+                        f"Сумма списания: {amount} бонусов\n"
+                        f"Заведение: {org.name}\n\n"
+                        f"Никому не сообщайте этот код, кроме кассира."
+                    )
+                    send_telegram_message(org.tg_bot_token, customer.telegram_id, text)
+                    channel = "telegram"
+                    channel_label = "Telegram"
+                    logger.info(f"Terminal OTP {code} sent via Telegram to {customer.telegram_id} (org {org.slug})")
+                except Exception as e:
+                    logger.error(f"Failed to send Telegram OTP: {e}")
+                    delivery_error = str(e)
 
-        # Priority 2: WhatsApp (WABA)
-        if not channel and org.is_waba_configured:
-            try:
-                from apps.core.services.waba_service import dispatch_waba_notification
-                waba_payload = {
-                    'phone': clean_phone,
-                    'text': code,
-                    'auth_code': code,
-                    'amount': str(amount),
-                    'org_name': org.name
-                }
-                results = dispatch_waba_notification(
-                    org=org,
-                    event_type='auth_code',
-                    actual_payload=waba_payload,
-                    recipient_phone=clean_phone
-                )
+            # Priority 2: WhatsApp (WABA)
+            if not channel and org.is_waba_configured:
+                try:
+                    from apps.core.services.waba_service import dispatch_waba_notification
+                    waba_payload = {
+                        'phone': clean_phone,
+                        'text': code,
+                        'auth_code': code,
+                        'amount': str(amount),
+                        'org_name': org.name
+                    }
+                    results = dispatch_waba_notification(
+                        org=org,
+                        event_type='auth_code',
+                        actual_payload=waba_payload,
+                        recipient_phone=clean_phone
+                    )
 
-                waba_success = False
-                if results and any(r.get('success') for r in results):
-                    waba_success = True
-                else:
-                    for r in results:
-                        if r.get('is_not_on_whatsapp'):
-                            not_on_whatsapp = True
-                            break
-                        err_msg = str(r.get('error') or '').lower()
-                        if 'not on whatsapp' in err_msg or 'not a valid whatsapp user' in err_msg or '131026' in err_msg:
-                            not_on_whatsapp = True
-                            break
+                    waba_success = False
+                    if results and any(r.get('success') for r in results):
+                        waba_success = True
+                    else:
+                        for r in results:
+                            if r.get('is_not_on_whatsapp'):
+                                not_on_whatsapp = True
+                                break
+                            err_msg = str(r.get('error') or '').lower()
+                            if 'not on whatsapp' in err_msg or 'not a valid whatsapp user' in err_msg or '131026' in err_msg:
+                                not_on_whatsapp = True
+                                break
 
-                if waba_success:
-                    channel = "whatsapp"
-                    logger.info(f"Terminal OTP {code} sent via WhatsApp to {clean_phone} (org {org.slug})")
-                else:
-                    delivery_error = results[0].get('error') if results else "WABA rules not configured or message failed"
-                    logger.warning(f"WABA OTP dispatch did not succeed for {clean_phone}: {delivery_error} (not_on_whatsapp={not_on_whatsapp})")
-            except Exception as e:
-                logger.error(f"Failed to send WABA OTP: {e}")
-                delivery_error = str(e)
+                    if waba_success:
+                        channel = "whatsapp"
+                        channel_label = "WhatsApp"
+                        logger.info(f"Terminal OTP {code} sent via WhatsApp to {clean_phone} (org {org.slug})")
+                    else:
+                        delivery_error = results[0].get('error') if results else "WABA rules not configured or message failed"
+                        logger.warning(f"WABA OTP dispatch did not succeed for {clean_phone}: {delivery_error} (not_on_whatsapp={not_on_whatsapp})")
+                except Exception as e:
+                    logger.error(f"Failed to send WABA OTP: {e}")
+                    delivery_error = str(e)
 
-        # Priority 3: SMS-Center (SMSC)
-        if not channel and org.is_smsc_configured:
-            try:
-                from apps.core.services.sms_service import send_sms_otp
-                sms_res = send_sms_otp(org=org, phone=clean_phone, code=code, amount=float(amount))
-                if sms_res.get('success'):
-                    channel = "sms"
-                    logger.info(f"Terminal OTP {code} sent via SMSC to {clean_phone} (id={sms_res.get('message_id')}, org {org.slug})")
-                else:
-                    logger.warning(f"SMSC OTP dispatch failed for {clean_phone}: {sms_res.get('error')}")
-                    delivery_error = sms_res.get('error')
-            except Exception as e:
-                logger.error(f"Failed to send SMS OTP via SMSC: {e}")
-                delivery_error = str(e)
+            # Priority 3: SMS-Center (SMSC)
+            if not channel and org.is_smsc_configured:
+                try:
+                    from apps.core.services.sms_service import send_sms_otp
+                    sms_res = send_sms_otp(org=org, phone=clean_phone, code=code, amount=float(amount))
+                    if sms_res.get('success'):
+                        channel = "sms"
+                        channel_label = "SMS"
+                        logger.info(f"Terminal OTP {code} sent via SMSC to {clean_phone} (id={sms_res.get('message_id')}, org {org.slug})")
+                    else:
+                        logger.warning(f"SMSC OTP dispatch failed for {clean_phone}: {sms_res.get('error')}")
+                        delivery_error = sms_res.get('error')
+                except Exception as e:
+                    logger.error(f"Failed to send SMS OTP via SMSC: {e}")
+                    delivery_error = str(e)
 
         if not channel:
             otp.delete()
+            if org.is_custom_otp_enabled:
+                return Response({
+                    "status": "error",
+                    "error_code": delivery_error_code or "CUSTOM_OTP_DELIVERY_FAILED",
+                    "message": delivery_error or "Не удалось отправить код через внешний сервис."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
             if not_on_whatsapp:
                 return Response({
                     "status": "error",
@@ -413,14 +451,167 @@ class TerminalRequestCodeView(APIView):
                 "message": delivery_error or "У гостя не подключен Telegram-бот и не удалось отправить код через WhatsApp или SMS."
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        otp.channel = channel
+        otp.save(update_fields=['channel'])
+
         return Response({
             "status": "success",
             "session_id": str(otp.session_id),
             "channel": channel,
+            "channel_label": channel_label,
+            "whatsapp_fallback_available": bool(channel == "custom" and org.is_waba_configured),
             "phone_masked": mask_phone(clean_phone),
             "expires_in_seconds": 180,
             "balance": customer_balance,
             "customer_name": customer_name
+        })
+
+
+class TerminalResendWhatsAppView(APIView):
+    """
+    Manual WhatsApp fallback endpoint called by iikoFront plugin after 15 seconds of inactivity
+    when primary delivery went through the organization's custom OTP webhook channel.
+    Sends the exact same 4-digit OTP code via organization's WABA so either Push or WhatsApp code works.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        org = get_org_from_secret(request)
+        if not org:
+            return Response(
+                {"error": "Неверный или отсутствующий секретный ключ терминала (X-Terminal-Secret)"},
+                status=status.HTTP_401_UNAUTHORIZED
+            )
+
+        if not org.is_active:
+            return Response({
+                "status": "error",
+                "error_code": "LICENSE_EXPIRED",
+                "message": "Лицензия сервиса лояльности не активна."
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        if not org.is_bonus_confirmation_enabled:
+            return Response({
+                "status": "error",
+                "error_code": "MODULE_DISABLED",
+                "message": "Модуль подтверждения списания бонусов не активирован."
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        if not org.is_waba_configured:
+            return Response({
+                "status": "error",
+                "error_code": "WABA_NOT_CONFIGURED",
+                "message": "Резервный канал WhatsApp не настроен для данного заведения."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        session_id = request.data.get('session_id')
+        if not session_id:
+            return Response({
+                "status": "error",
+                "error_code": "SESSION_REQUIRED",
+                "message": "Параметр 'session_id' обязателен."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        otp = TerminalPaymentOtp.objects.filter(organization=org, session_id=session_id).first()
+        if not otp:
+            return Response({
+                "status": "error",
+                "error_code": "SESSION_NOT_FOUND",
+                "message": "Сессия подтверждения не найдена. Повторите оплату заново."
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        if otp.is_verified:
+            return Response({
+                "status": "error",
+                "error_code": "ALREADY_VERIFIED",
+                "message": "Данный код уже подтвержден."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        now = timezone.now()
+        if now > otp.expires_at:
+            return Response({
+                "status": "error",
+                "error_code": "CODE_EXPIRED",
+                "message": "Срок действия кода истек. Повторите оплату заново."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if otp.whatsapp_fallback_sent_at:
+            return Response({
+                "status": "error",
+                "error_code": "ALREADY_RESENT",
+                "message": "Код уже был повторно отправлен в WhatsApp."
+            }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # Prevent immediate abuse before the 15s inactivity delay (allow 10s buffer for clock/timer skew)
+        elapsed_sec = (now - otp.created_at).total_seconds()
+        if elapsed_sec < 10:
+            wait_sec = max(1, int(15 - elapsed_sec))
+            return Response({
+                "status": "error",
+                "error_code": "TOO_EARLY",
+                "message": f"Отправка в WhatsApp станет доступна через {wait_sec} сек."
+            }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
+        not_on_whatsapp = False
+        delivery_error = None
+        waba_success = False
+        try:
+            from apps.core.services.waba_service import dispatch_waba_notification
+            waba_payload = {
+                'phone': otp.phone,
+                'text': otp.code,
+                'auth_code': otp.code,
+                'amount': str(float(otp.amount)),
+                'org_name': org.name,
+            }
+            results = dispatch_waba_notification(
+                org=org,
+                event_type='auth_code',
+                actual_payload=waba_payload,
+                recipient_phone=otp.phone,
+            )
+
+            if results and any(r.get('success') for r in results):
+                waba_success = True
+            else:
+                for r in results:
+                    if r.get('is_not_on_whatsapp'):
+                        not_on_whatsapp = True
+                        break
+                    err_msg = str(r.get('error') or '').lower()
+                    if 'not on whatsapp' in err_msg or 'not a valid whatsapp user' in err_msg or '131026' in err_msg:
+                        not_on_whatsapp = True
+                        break
+                delivery_error = results[0].get('error') if results else "Правило отправки WABA не настроено или сообщение не доставлено."
+        except Exception as e:
+            logger.error(f"[TerminalResendWhatsApp] Failed to send WhatsApp fallback OTP: {e}")
+            delivery_error = str(e)
+
+        if not waba_success:
+            if not_on_whatsapp:
+                return Response({
+                    "status": "error",
+                    "error_code": "NO_WHATSAPP",
+                    "message": f"У клиента с номером {mask_phone(otp.phone)} нет WhatsApp."
+                }, status=status.HTTP_400_BAD_REQUEST)
+            return Response({
+                "status": "error",
+                "error_code": "WABA_DELIVERY_FAILED",
+                "message": delivery_error or "Не удалось отправить код в WhatsApp."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        otp.whatsapp_fallback_sent_at = now
+        otp.expires_at = now + timedelta(seconds=180)
+        otp.save(update_fields=['whatsapp_fallback_sent_at', 'expires_at'])
+        logger.info(f"[TerminalResendWhatsApp] Fallback OTP {otp.code} sent via WhatsApp to {otp.phone} (org {org.slug}, session={otp.session_id})")
+
+        return Response({
+            "status": "success",
+            "channel": "whatsapp",
+            "channel_label": "WhatsApp",
+            "phone_masked": mask_phone(otp.phone),
+            "expires_in_seconds": 180,
+            "message": "Код подтверждения отправлен в WhatsApp."
         })
 
 

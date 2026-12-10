@@ -85,6 +85,39 @@ class Organization(models.Model):
     smsc_password = EncryptedCharField("SMSC Пароль / API Ключ", max_length=512, blank=True, null=True)
     smsc_sender = models.CharField("SMSC Имя отправителя (Sender)", max_length=64, blank=True, default="")
 
+    # Внешний приоритетный канал OTP (Webhook / Push стороннего приложения)
+    is_custom_otp_enabled = models.BooleanField(
+        "Включен внешний приоритетный OTP-канал (Webhook)",
+        default=False
+    )
+    custom_otp_channel_name = models.CharField(
+        "Название внешнего OTP-канала (для кассира)",
+        max_length=64,
+        blank=True,
+        default="Мобильное приложение"
+    )
+    custom_otp_webhook_url = models.URLField(
+        "URL принимающего API (Webhook)",
+        max_length=500,
+        blank=True,
+        default=""
+    )
+    custom_otp_token = EncryptedCharField(
+        "Секретный токен внешнего OTP-канала",
+        max_length=255,
+        blank=True,
+        null=True
+    )
+    custom_otp_timeout_seconds = models.PositiveSmallIntegerField(
+        "Таймаут запроса к внешнему OTP API (сек)",
+        default=7
+    )
+    custom_otp_extra_headers = models.JSONField(
+        "Дополнительные HTTP-заголовки внешнего OTP API",
+        default=dict,
+        blank=True
+    )
+
     # Модули (переключатели)
     is_loyalty_enabled = models.BooleanField("Включена система лояльности", default=True)
     is_analytics_enabled = models.BooleanField("Включена аналитика и закупки", default=False)
@@ -203,6 +236,14 @@ class Organization(models.Model):
     @property
     def is_smsc_configured(self):
         return bool(self.is_smsc_enabled and self.smsc_login and self.smsc_password)
+
+    @property
+    def is_custom_otp_configured(self):
+        return bool(self.is_custom_otp_enabled and self.custom_otp_webhook_url and self.custom_otp_token)
+
+    @property
+    def has_custom_otp_credentials(self):
+        return bool(self.custom_otp_webhook_url and self.custom_otp_token)
 
     def get_tma_link(self):
         if self.tma_direct_link:

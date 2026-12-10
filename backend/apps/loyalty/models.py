@@ -232,6 +232,8 @@ class TerminalPaymentOtp(models.Model):
     amount = models.DecimalField("Сумма к списанию", max_digits=10, decimal_places=2, default=0.00)
     order_id = models.CharField("ID заказа в iiko", max_length=100, blank=True, null=True)
     session_id = models.UUIDField("ID сессии проверки", default=uuid.uuid4, unique=True, db_index=True)
+    channel = models.CharField("Канал первичной отправки", max_length=32, blank=True, default="")
+    whatsapp_fallback_sent_at = models.DateTimeField("Время резервной отправки в WhatsApp", null=True, blank=True)
     is_verified = models.BooleanField("Подтвержден", default=False)
     attempts = models.PositiveIntegerField("Попыток ввода", default=0)
     expires_at = models.DateTimeField("Срок действия")

@@ -1,4 +1,6 @@
 import os
+import secrets
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
@@ -787,6 +789,114 @@ class OrganizationSmscSendTestView(APIView):
             "message": f"Тестовое SMS успешно отправлено на {phone}!",
             "details": res
         })
+
+
+class OrganizationCustomOtpGenerateTokenView(APIView):
+    """
+    Generates a new cryptographically secure token for the organization's external OTP webhook channel,
+    saves it immediately (encrypted), and returns it once so the admin can copy and share it with the partner service.
+    """
+    permission_classes = [permissions.IsAuthenticated, IsOrgManager]
+
+    def post(self, request, organization_id, *args, **kwargs):
+        org = get_object_or_404(Organization, id=organization_id)
+        new_token = f"otp_{secrets.token_urlsafe(32)}"
+        org.custom_otp_token = new_token
+        org.save(update_fields=['custom_otp_token'])
+        return Response({
+            "status": "success",
+            "token": new_token,
+            "has_custom_otp_credentials": org.has_custom_otp_credentials,
+            "is_custom_otp_configured": org.is_custom_otp_configured,
+            "message": "Новый секретный токен сгенерирован и сохранен."
+        })
+
+
+class OrganizationCustomOtpSendTestView(APIView):
+    """
+    Sends a test OTP JSON webhook payload to the organization's configured external API URL
+    and returns full diagnostics (HTTP status, latency, response preview).
+    """
+    permission_classes = [permissions.IsAuthenticated, IsOrgManager]
+
+    def post(self, request, organization_id, *args, **kwargs):
+        org = get_object_or_404(Organization, id=organization_id)
+        phone = (request.data.get('phone') or '').strip()
+        if not phone:
+            return Response(
+                {"error": "Укажите номер телефона для тестовой отправки"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        customer_name = (request.data.get('customer_name') or 'Тестовый Гость').strip()
+        card_number = (request.data.get('card_number') or '00001234').strip()
+        code = (request.data.get('code') or '1234').strip()
+        try:
+            amount = float(request.data.get('amount') or 500.0)
+        except (TypeError, ValueError):
+            amount = 500.0
+
+        from apps.core.services.custom_otp_service import CustomOtpWebhookService
+        service = CustomOtpWebhookService(org)
+        res = service.send_test(
+            phone=phone,
+            customer_name=customer_name,
+            card_number=card_number,
+            code=code,
+            amount=amount,
+        )
+        if not res.get("success"):
+            return Response({
+                "status": "error",
+                "error": res.get("error", "Ошибка отправки тестового запроса"),
+                "error_code": res.get("error_code"),
+                "status_code": res.get("status_code"),
+                "latency_ms": res.get("latency_ms"),
+                "response_body": res.get("response_body", ""),
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": f"Тестовый OTP успешно принят внешним сервисом (HTTP {res.get('status_code')}, {res.get('latency_ms')} мс)!",
+            "status_code": res.get("status_code"),
+            "latency_ms": res.get("latency_ms"),
+            "response_body": res.get("response_body", ""),
+            "sent_payload": res.get("sent_payload"),
+        })
+
+
+class OrganizationCustomOtpIntegrationDocView(APIView):
+    """
+    Downloads a ready-to-share integration guide (HTML or Markdown) for the third-party service
+    containing the organization's saved Webhook URL, secret token, JSON schema, and signature verification examples.
+    """
+    permission_classes = [permissions.IsAuthenticated, IsOrgManager]
+
+    def get(self, request, organization_id, *args, **kwargs):
+        org = get_object_or_404(Organization, id=organization_id)
+        if not org.has_custom_otp_credentials:
+            return Response(
+                {"error": "Сначала укажите URL принимающего API, сгенерируйте токен и сохраните настройки."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        fmt = (request.query_params.get('doc_format') or 'html').lower()
+        if fmt not in ('html', 'md'):
+            fmt = 'html'
+
+        from apps.core.services.custom_otp_service import render_custom_otp_integration_doc
+        doc_content = render_custom_otp_integration_doc(org, fmt=fmt)
+
+        if fmt == 'md':
+            content_type = 'text/markdown; charset=utf-8'
+            filename = f"otp-integration-guide-{org.slug}.md"
+        else:
+            content_type = 'text/html; charset=utf-8'
+            filename = f"otp-integration-guide-{org.slug}.html"
+
+        response = HttpResponse(doc_content, content_type=content_type)
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
 
 
 class OrganizationWabaLogsView(APIView):

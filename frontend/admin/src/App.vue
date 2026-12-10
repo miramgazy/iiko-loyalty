@@ -320,6 +320,7 @@ const settingsSubTabs = computed(() => {
     { id: 'general', label: 'Основные / Telegram', icon: '⚙️' },
     { id: 'waba', label: 'Настройка WABA', icon: '💬' },
     { id: 'smsc', label: 'SMS-Центр (SMSC)', icon: '📱' },
+    { id: 'custom_otp', label: 'Внешний канал OTP', icon: '🔔' },
     { id: 'iiko', label: 'Интеграция iiko Cloud API', icon: '☁️' },
     { id: 'iiko_server', label: 'Интеграция iiko Server API', icon: '🖥️' },
   ]

@@ -1400,6 +1400,274 @@ class TerminalPaymentOtpTests(APITestCase):
         self.assertEqual(cust.iiko_card_number, card)
         mock_add_card.assert_called_once_with(str(cust.iiko_customer_id), card)
 
+    @patch("apps.core.services.custom_otp_service.requests.post")
+    @patch("apps.loyalty.terminal_views.send_telegram_message")
+    @patch("apps.core.services.waba_service.dispatch_waba_notification")
+    @patch("apps.core.services.sms_service.send_sms_otp")
+    def test_custom_otp_priority_channel_skips_other_channels_and_signs_payload(
+        self, mock_sms, mock_waba, mock_tg, mock_post
+    ):
+        import hashlib
+        import hmac
+        import json as _json
+        from unittest.mock import MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = '{"success": true}'
+        mock_resp.json.return_value = {"success": True}
+        mock_post.return_value = mock_resp
+
+        # Enable ALL channels including priority custom OTP
+        self.organization.tg_bot_token = "tg_token_123"
+        self.organization.is_waba_enabled = True
+        self.organization.waba_access_token = "waba_tok"
+        self.organization.waba_phone_number_id = "waba_phone"
+        self.organization.is_smsc_enabled = True
+        self.organization.smsc_login = "smsc_u"
+        self.organization.smsc_password = "smsc_p"
+        self.organization.is_custom_otp_enabled = True
+        self.organization.custom_otp_channel_name = "Мобильное приложение"
+        self.organization.custom_otp_webhook_url = "https://partner-app.example.com/api/otp"
+        self.organization.custom_otp_token = "otp_super_secret_token"
+        self.organization.custom_otp_extra_headers = {"X-App-Id": "mobile-v2"}
+        self.organization.save()
+        mock_post.reset_mock()
+
+        Customer.objects.create(
+            organization=self.organization,
+            phone="+77019998877",
+            telegram_id=123456789,
+            first_name="Дамир",
+            last_name="Алиев",
+            iiko_card_number="CARD-7788",
+            loyalty_balance=2500.0,
+        )
+
+        res = self.client.post(
+            "/api/loyalty/terminal/request-code/",
+            {
+                "terminal_id": str(self.terminal.terminal_id),
+                "phone": "+77019998877",
+                "amount": 750,
+                "order_id": "order-uuid-001",
+            },
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["channel"], "custom")
+        self.assertEqual(res.data["channel_label"], "Мобильное приложение")
+        self.assertTrue(res.data["whatsapp_fallback_available"])
+
+        # Other channels MUST NOT be invoked
+        mock_tg.assert_not_called()
+        mock_waba.assert_not_called()
+        mock_sms.assert_not_called()
+        mock_post.assert_called_once()
+
+        # Verify outgoing payload and security headers
+        call_args = mock_post.call_args
+        self.assertEqual(call_args.args[0], "https://partner-app.example.com/api/otp")
+        sent_headers = call_args.kwargs["headers"]
+        raw_body = call_args.kwargs["data"]
+        body = _json.loads(raw_body.decode("utf-8"))
+
+        self.assertEqual(sent_headers["Authorization"], "Bearer otp_super_secret_token")
+        self.assertEqual(sent_headers["X-OTP-Token"], "otp_super_secret_token")
+        self.assertEqual(sent_headers["X-App-Id"], "mobile-v2")
+
+        ts = sent_headers["X-OTP-Timestamp"]
+        expected_sig = "sha256=" + hmac.new(
+            b"otp_super_secret_token",
+            f"{ts}.".encode("utf-8") + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(sent_headers["X-OTP-Signature"], expected_sig)
+
+        self.assertEqual(body["event"], "bonus_payment_otp")
+        self.assertFalse(body["is_test"])
+        self.assertEqual(body["phone"], "+77019998877")
+        self.assertEqual(body["card_number"], "CARD-7788")
+        self.assertEqual(body["customer_name"], "Дамир Алиев")
+        self.assertEqual(body["terminal_id"], str(self.terminal.terminal_id))
+        self.assertEqual(body["amount"], 750.0)
+        self.assertEqual(body["order_id"], "order-uuid-001")
+        self.assertEqual(body["session_id"], res.data["session_id"])
+        self.assertEqual(len(body["code"]), 4)
+        self.assertIn("timestamp", body)
+
+    @patch("apps.core.services.custom_otp_service.requests.post")
+    @patch("apps.core.services.waba_service.dispatch_waba_notification")
+    def test_custom_otp_failure_does_not_auto_fallback_to_whatsapp(self, mock_waba, mock_post):
+        from unittest.mock import MagicMock
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.text = '{"success": false, "error": "Нет push-токена клиента"}'
+        mock_resp.json.return_value = {"success": False, "error": "Нет push-токена клиента"}
+        mock_post.return_value = mock_resp
+
+        self.organization.is_waba_enabled = True
+        self.organization.waba_access_token = "waba_tok"
+        self.organization.waba_phone_number_id = "waba_phone"
+        self.organization.is_custom_otp_enabled = True
+        self.organization.custom_otp_webhook_url = "https://partner-app.example.com/api/otp"
+        self.organization.custom_otp_token = "otp_secret"
+        self.organization.save()
+
+        Customer.objects.create(
+            organization=self.organization,
+            phone="+77018887766",
+            first_name="Алия",
+            loyalty_balance=1000.0,
+        )
+
+        res = self.client.post(
+            "/api/loyalty/terminal/request-code/",
+            {"terminal_id": str(self.terminal.terminal_id), "phone": "+77018887766", "amount": 200},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Нет push-токена клиента", res.data["message"])
+        mock_waba.assert_not_called()
+
+    @patch("apps.core.services.waba_service.dispatch_waba_notification")
+    def test_terminal_resend_whatsapp_fallback_sends_same_code_after_delay(self, mock_waba):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.loyalty.models import TerminalPaymentOtp
+
+        mock_waba.return_value = [{"success": True}]
+
+        self.organization.is_waba_enabled = True
+        self.organization.waba_access_token = "waba_tok"
+        self.organization.waba_phone_number_id = "waba_phone"
+        self.organization.save()
+
+        otp = TerminalPaymentOtp.objects.create(
+            organization=self.organization,
+            terminal=self.terminal,
+            phone="+77013334455",
+            code="5678",
+            amount=300.0,
+            channel="custom",
+            expires_at=timezone.now() + timedelta(seconds=180),
+        )
+
+        # Immediately (<10s) -> TOO_EARLY
+        res_early = self.client.post(
+            "/api/loyalty/terminal/resend-whatsapp/",
+            {"session_id": str(otp.session_id)},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res_early.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(res_early.data["error_code"], "TOO_EARLY")
+
+        # Simulate 16 seconds elapsed
+        TerminalPaymentOtp.objects.filter(pk=otp.pk).update(
+            created_at=timezone.now() - timedelta(seconds=16)
+        )
+
+        res_ok = self.client.post(
+            "/api/loyalty/terminal/resend-whatsapp/",
+            {"session_id": str(otp.session_id)},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_ok.data["channel"], "whatsapp")
+        mock_waba.assert_called_once()
+        self.assertEqual(mock_waba.call_args.kwargs["actual_payload"]["auth_code"], "5678")
+
+        # Second attempt -> ALREADY_RESENT
+        res_dup = self.client.post(
+            "/api/loyalty/terminal/resend-whatsapp/",
+            {"session_id": str(otp.session_id)},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res_dup.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(res_dup.data["error_code"], "ALREADY_RESENT")
+
+        # Original 4-digit code still verifies cleanly
+        res_verify = self.client.post(
+            "/api/loyalty/terminal/verify-code/",
+            {"session_id": str(otp.session_id), "code": "5678"},
+            HTTP_X_TERMINAL_SECRET="test_secret_123",
+        )
+        self.assertEqual(res_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_verify.data["verified"])
+
+    @patch("apps.core.services.custom_otp_service.requests.post")
+    def test_custom_otp_admin_generate_token_test_and_doc_download(self, mock_post):
+        from unittest.mock import MagicMock
+        from django.contrib.auth import get_user_model
+        from apps.accounts.models import UserOrganization
+
+        User = get_user_model()
+        manager = User.objects.create_user(username="otp_mgr", password="password123")
+        UserOrganization.objects.create(
+            user=manager,
+            organization=self.organization,
+            role=UserOrganization.ROLE_ORG_MANAGER,
+        )
+        self.client.force_authenticate(user=manager)
+
+        # Doc download blocked before URL & token saved
+        res_doc_fail = self.client.get(f"/api/core/organizations/{self.organization.id}/custom-otp/integration-doc/")
+        self.assertEqual(res_doc_fail.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Generate token
+        res_tok = self.client.post(f"/api/core/organizations/{self.organization.id}/custom-otp/generate-token/")
+        self.assertEqual(res_tok.status_code, status.HTTP_200_OK)
+        generated_token = res_tok.data["token"]
+        self.assertTrue(generated_token.startswith("otp_"))
+
+        # Save webhook URL via settings PATCH
+        res_patch = self.client.patch(
+            f"/api/core/organizations/{self.organization.id}/settings/",
+            {
+                "is_custom_otp_enabled": True,
+                "custom_otp_channel_name": "Push Приложение",
+                "custom_otp_webhook_url": "https://partner.example.com/hooks/otp",
+                "custom_otp_timeout_seconds": 6,
+            },
+            format="json",
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_patch.data["has_custom_otp_credentials"])
+        self.assertTrue(res_patch.data["is_custom_otp_configured"])
+        self.assertEqual(res_patch.data["custom_otp_token"], "••••••••")
+
+        # Download HTML & Markdown integration guides
+        res_html = self.client.get(f"/api/core/organizations/{self.organization.id}/custom-otp/integration-doc/?doc_format=html")
+        self.assertEqual(res_html.status_code, status.HTTP_200_OK)
+        html_text = res_html.content.decode("utf-8")
+        self.assertIn("https://partner.example.com/hooks/otp", html_text)
+        self.assertIn(generated_token, html_text)
+        self.assertIn("Push Приложение", html_text)
+
+        res_md = self.client.get(f"/api/core/organizations/{self.organization.id}/custom-otp/integration-doc/?doc_format=md")
+        self.assertEqual(res_md.status_code, status.HTTP_200_OK)
+        md_text = res_md.content.decode("utf-8")
+        self.assertIn(generated_token, md_text)
+        self.assertIn("bonus_payment_otp", md_text)
+
+        # Send test webhook
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = '{"success": true}'
+        mock_resp.json.return_value = {"success": True}
+        mock_post.return_value = mock_resp
+
+        res_test = self.client.post(
+            f"/api/core/organizations/{self.organization.id}/custom-otp/send-test/",
+            {"phone": "+77012223344", "customer_name": "Тест", "card_number": "999111"},
+            format="json",
+        )
+        self.assertEqual(res_test.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_test.data["status_code"], 200)
+        self.assertTrue(res_test.data["sent_payload"]["is_test"])
+        self.assertEqual(res_test.data["sent_payload"]["event"], "bonus_payment_otp_test")
+
 
 
 

@@ -9,6 +9,7 @@ from apps.core.views import (
     OrganizationWabaTemplatesView, OrganizationWabaPhoneNumbersView, OrganizationWabaSendTestView,
     OrganizationWabaLogsView, OrganizationWabaRulesViewSet,
     OrganizationSmscCheckBalanceView, OrganizationSmscSendTestView,
+    OrganizationCustomOtpGenerateTokenView, OrganizationCustomOtpSendTestView, OrganizationCustomOtpIntegrationDocView,
     SuperAdminOrganizationTerminalsView, SuperAdminSyncTerminalsView,
     SuperAdminTerminalToggleView, SuperAdminTerminalBulkToggleView
 )
@@ -51,6 +52,11 @@ urlpatterns = [
     # SMS-Center endpoints
     path('organizations/<int:organization_id>/smsc/check-balance/', OrganizationSmscCheckBalanceView.as_view(), name='org_smsc_check_balance'),
     path('organizations/<int:organization_id>/smsc/send-test/', OrganizationSmscSendTestView.as_view(), name='org_smsc_send_test'),
+
+    # Custom External OTP Webhook endpoints
+    path('organizations/<int:organization_id>/custom-otp/generate-token/', OrganizationCustomOtpGenerateTokenView.as_view(), name='org_custom_otp_generate_token'),
+    path('organizations/<int:organization_id>/custom-otp/send-test/', OrganizationCustomOtpSendTestView.as_view(), name='org_custom_otp_send_test'),
+    path('organizations/<int:organization_id>/custom-otp/integration-doc/', OrganizationCustomOtpIntegrationDocView.as_view(), name='org_custom_otp_integration_doc'),
 
     # TMA Employees
     path('organizations/<int:organization_id>/tma-employees/', TmaEmployeeViewSet.as_view({'get': 'list', 'post': 'create'}), name='org_tma_employees'),
