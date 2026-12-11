@@ -1903,11 +1903,11 @@ class WebOnboardingTelegramCompleteView(APIView):
 
         from django.db import transaction
         with transaction.atomic():
-            locked = WebTelegramAuthSession.objects.select_for_update().select_related('customer').get(pk=session.pk)
+            locked = WebTelegramAuthSession.objects.select_for_update().get(pk=session.pk)
             if locked.is_consumed or locked.status != WebTelegramAuthSession.STATUS_NEEDS_DETAILS:
                 return Response({"error": "Сессия уже использована"}, status=status.HTTP_400_BAD_REQUEST)
 
-            customer = locked.customer
+            customer = Customer.objects.filter(pk=locked.customer_id).first() if locked.customer_id else None
             if not customer:
                 customer = Customer.objects.create(
                     organization=org,
